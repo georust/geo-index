@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::BinaryHeap;
 
 #[cfg(feature = "use-geo_0_31")]
 use geo_0_31::Geometry;
@@ -11,6 +11,7 @@ use crate::r#type::IndexableNum;
 #[cfg(feature = "use-geo_0_31")]
 use crate::rtree::distance::DistanceMetric;
 use crate::rtree::index::{RTree, RTreeRef};
+use crate::rtree::search::BoxSearch;
 use crate::rtree::traversal::{IntersectionIterator, Node};
 use crate::rtree::util::upper_bound;
 use crate::rtree::RTreeMetadata;
@@ -162,93 +163,14 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
 
     /// Search an RTree given the provided bounding box.
     ///
-    /// Results are the indexes of the inserted objects in insertion order.
+    /// Returns the original insertion indices in packed leaf order.
     fn search(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> Vec<u32> {
-        let boxes = self.boxes();
-        let indices = self.indices();
-        if boxes.is_empty() {
-            return vec![];
-        }
-
-        let mut outer_node_index = boxes.len().checked_sub(4);
-
-        let mut queue = VecDeque::with_capacity(self.node_size() as usize);
-        let mut results = vec![];
-
-        while let Some(node_index) = outer_node_index {
-            // find the end index of the node
-            let end = (node_index + self.node_size() as usize * 4)
-                .min(upper_bound(node_index, self.level_bounds()));
-
-            // search through child nodes
-            for pos in (node_index..end).step_by(4) {
-                // Safety: pos was checked before to be within bounds
-                // Justification: avoiding bounds check improves performance by up to 30%
-                let (node_min_x, node_min_y, node_max_x, node_max_y) = unsafe {
-                    let node_min_x = *boxes.get_unchecked(pos);
-                    let node_min_y = *boxes.get_unchecked(pos + 1);
-                    let node_max_x = *boxes.get_unchecked(pos + 2);
-                    let node_max_y = *boxes.get_unchecked(pos + 3);
-                    (node_min_x, node_min_y, node_max_x, node_max_y)
-                };
-
-                // check if the query box disjoint with the node box
-                if max_x < node_min_x
-                    || max_y < node_min_y
-                    || min_x > node_max_x
-                    || min_y > node_max_y
-                {
-                    continue;
-                }
-
-                let index = indices.get(pos >> 2);
-
-                if node_index >= self.num_items() as usize * 4 {
-                    queue.push_back(index); // node; add it to the search queue
-                } else {
-                    // Since the max items of the index is u32, we can coerce to u32
-                    results.push(index.try_into().unwrap()); // leaf item
-                }
-            }
-
-            outer_node_index = queue.pop_front();
-        }
-
-        results
+        BoxSearch::new(self, [min_x, min_y, max_x, max_y]).collect()
     }
 
     /// Lazily yields the results of [`Self::search`]. Drop the iterator to stop traversal.
     fn search_iter(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> impl Iterator<Item = u32> {
-        let boxes = self.boxes();
-        let indices = self.indices();
-        let leaf_end = self.num_items() as usize * 4;
-        let node_width = self.node_size() as usize * 4;
-        let bounds = self.level_bounds();
-        // Descend immediately, saving the remaining siblings at each level.
-        // Packed children are contiguous and visited in the original order.
-        let mut siblings = tinyvec::TinyVec::<[std::ops::Range<usize>; 8]>::new();
-        let mut positions = boxes.len().saturating_sub(4)..boxes.len();
-        std::iter::from_fn(move || loop {
-            if positions.is_empty() {
-                positions = siblings.pop()?;
-                continue;
-            }
-            let pos = positions.start;
-            positions.start += 4;
-            if max_x < boxes[pos]
-                || max_y < boxes[pos + 1]
-                || min_x > boxes[pos + 2]
-                || min_y > boxes[pos + 3]
-            {
-                continue;
-            }
-            let index = indices.get(pos / 4);
-            if pos < leaf_end {
-                return Some(index as u32);
-            }
-            let end = (index + node_width).min(upper_bound(index, bounds));
-            siblings.push(std::mem::replace(&mut positions, index..end));
-        })
+        BoxSearch::new(self, [min_x, min_y, max_x, max_y]).items()
     }
 
     /// Yields borrowed, nonempty runs of insertion indices in search order.
@@ -278,60 +200,12 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         max_x: N,
         max_y: N,
     ) -> impl Iterator<Item = Indices<'_>> {
-        let boxes: &[[N; 4]] = bytemuck::cast_slice(self.boxes());
-        let indices = self.indices();
-        let leaf_end = self.num_items() as usize;
-        let size = self.node_size() as usize;
-        let bounds = self.level_bounds();
-        let mut siblings = tinyvec::TinyVec::<[std::ops::Range<usize>; 8]>::new();
-        let count = boxes.len();
-        let mut nodes = count.saturating_sub(1)..count;
-        // Evaluating all four comparisons avoids short-circuit branches in a sibling scan.
-        let intersects =
-            move |b: &[N; 4]| !((max_x < b[0]) | (max_y < b[1]) | (min_x > b[2]) | (min_y > b[3]));
-        std::iter::from_fn(move || loop {
-            let Some(offset) = boxes[nodes.clone()].iter().position(&intersects) else {
-                nodes = siblings.pop()?;
-                continue;
-            };
-            let i = nodes.start + offset;
-            nodes.start = i + 1;
-            if i < leaf_end {
-                let run_len = boxes[nodes.clone()]
-                    .iter()
-                    .take_while(|b| intersects(b))
-                    .count();
-                let end = nodes.start + run_len;
-                nodes.start = (end + 1).min(nodes.end);
-                return Some(indices.slice(i..end));
-            }
-            let start = indices.get(i) / 4;
-            // Each suspended range is one ancestor, so we already know the child level.
-            let mut level = bounds.len() - 2 - siblings.len();
-            let end = (start + size).min(bounds[level] / 4);
-            let b = &boxes[i];
-            if min_x <= b[0] && min_y <= b[1] && max_x >= b[2] && max_y >= b[3] {
-                if i == count - 1 {
-                    return Some(indices.slice(0..leaf_end));
-                }
-                // Each packed level stores children in parent order. Follow only
-                // the two boundary nodes to locate the entire run of leaf IDs.
-                let (mut left, mut right) = (start, end);
-                while left >= leaf_end {
-                    left = indices.get(left) / 4;
-                    let last = indices.get(right - 1) / 4;
-                    level -= 1;
-                    right = (last + size).min(bounds[level] / 4);
-                }
-                return Some(indices.slice(left..right));
-            }
-            siblings.push(std::mem::replace(&mut nodes, start..end));
-        })
+        BoxSearch::new(self, [min_x, min_y, max_x, max_y]).slices()
     }
 
     /// Search an RTree given the provided bounding box.
     ///
-    /// Results are the indexes of the inserted objects in insertion order.
+    /// Returns the original insertion indices in packed leaf order.
     fn search_rect(&self, rect: &impl RectTrait<T = N>) -> Vec<u32> {
         self.search(
             rect.min().x(),

@@ -20,10 +20,20 @@ fn resume_across_nodes_and_leaves() {
         let kd = KDTreeRef::<i32>::try_new(&kd_buf).unwrap();
         let rt = RTreeRef::<i32>::try_new(&rt_buf).unwrap();
         for (lo, hi) in [(0, 192), (36, 100), (192, 192), (200, 201)] {
-            check_batches(rt.search_slices(lo, lo, hi, hi), rt.search(lo, lo, hi, hi));
+            // Scan the packed leaves independently of the shared node traversal.
+            let expected: Vec<_> = rt
+                .boxes()
+                .chunks_exact(4)
+                .take(rt.num_items() as usize)
+                .enumerate()
+                .filter(|(_, b)| b[0] <= hi && b[1] <= hi && b[2] >= lo && b[3] >= lo)
+                .map(|(i, _)| rt.indices().get(i) as u32)
+                .collect();
+            assert_eq!(rt.search(lo, lo, hi, hi), expected);
+            check_batches(rt.search_slices(lo, lo, hi, hi), expected.clone());
             check_batches(kd.range_slices(lo, lo, hi, hi), kd.range(lo, lo, hi, hi));
             check_batches(kd.within_slices(50, 50, hi), kd.within(50, 50, hi));
-            check_resume(rt.search_iter(lo, lo, hi, hi), rt.search(lo, lo, hi, hi));
+            check_resume(rt.search_iter(lo, lo, hi, hi), expected);
             check_resume(kd.range_iter(lo, lo, hi, hi), kd.range(lo, lo, hi, hi));
             check_resume(kd.within_iter(50, 50, hi), kd.within(50, 50, hi));
         }

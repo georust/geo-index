@@ -187,6 +187,7 @@ fn tiny_boxes(c: &mut Criterion) {
     let mut batches = [0; CAPACITIES.len()];
     for &[x, y, r, t] in &queries {
         let expected = tree.search(x, y, r, t);
+        assert!(tree.search_iter(x, y, r, t).eq(expected.iter().copied()));
         hits += expected.len();
         borrowed_runs += tree.search_slices(x, y, r, t).count();
         for (count, capacity) in batches.iter_mut().zip(CAPACITIES) {
@@ -289,6 +290,18 @@ fn tiny_boxes(c: &mut Criterion) {
     }
     // On this fixture every query has at most 36 hits. Reserve once on the
     // first hit to isolate the cost of growing the output across batches.
+    compare("reserved_slices", &mut |[x, y, r, t]| {
+        let mut runs = tree.search_slices(x, y, r, t);
+        let Some(first) = runs.next() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(36);
+        first.extend_vec(&mut out);
+        for run in runs {
+            run.extend_vec(&mut out);
+        }
+        out
+    });
     for capacity in [4, 16, 36, 64] {
         let mut storage = vec![0; capacity];
         compare(&format!("reserved_{capacity}"), &mut |[x, y, r, t]| {

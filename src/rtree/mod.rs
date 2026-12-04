@@ -68,6 +68,7 @@ mod constants;
 #[cfg(feature = "use-geo_0_31")]
 pub mod distance;
 mod index;
+mod search;
 pub mod sort;
 mod r#trait;
 mod traversal;
