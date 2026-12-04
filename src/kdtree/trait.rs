@@ -36,6 +36,9 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
     /// Returns indices of found items
     fn range(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> Vec<u32> {
         let indices = self.indices();
+        if indices.is_empty() {
+            return Vec::new();
+        }
         let coords = self.coords();
         let node_size = self.node_size();
 
@@ -96,11 +99,36 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
         result
     }
 
+    /// Lazily yields the results of [`Self::range`]. Drop the iterator to stop traversal.
+    fn range_iter(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> impl Iterator<Item = u32> {
+        query_iter(
+            self,
+            move |x, y| x >= min_x && x <= max_x && y >= min_y && y <= max_y,
+            move |axis, value| {
+                if axis == 0 {
+                    (min_x <= value, max_x >= value)
+                } else {
+                    (min_y <= value, max_y >= value)
+                }
+            },
+        )
+    }
+
     /// Search the index for items within a given bounding box.
     ///
     /// Returns indices of found items
     fn range_rect(&self, rect: &impl RectTrait<T = N>) -> Vec<u32> {
         self.range(
+            rect.min().x(),
+            rect.min().y(),
+            rect.max().x(),
+            rect.max().y(),
+        )
+    }
+
+    /// Lazily yields the results of [`Self::range_rect`]. Drop the iterator to stop traversal.
+    fn range_rect_iter(&self, rect: &impl RectTrait<T = N>) -> impl Iterator<Item = u32> {
+        self.range_iter(
             rect.min().x(),
             rect.min().y(),
             rect.max().x(),
@@ -117,6 +145,9 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
     /// Returns indices of found items
     fn within(&self, qx: N, qy: N, r: N) -> Vec<u32> {
         let indices = self.indices();
+        if indices.is_empty() {
+            return Vec::new();
+        }
         let coords = self.coords();
         let node_size = self.node_size();
 
@@ -173,6 +204,19 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
         result
     }
 
+    /// Lazily yields the results of [`Self::within`]. Drop the iterator to stop traversal.
+    fn within_iter(&self, qx: N, qy: N, r: N) -> impl Iterator<Item = u32> {
+        let r2 = r * r;
+        query_iter(
+            self,
+            move |x, y| sq_dist(x, y, qx, qy) <= r2,
+            move |axis, value| {
+                let center = if axis == 0 { qx } else { qy };
+                (center - r <= value, center + r >= value)
+            },
+        )
+    }
+
     /// Search the index for items within a given radius.
     ///
     /// - coord: coordinate of query point
@@ -183,10 +227,57 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
         self.within(coord.x(), coord.y(), r)
     }
 
+    /// Lazily yields the results of [`Self::within_coord`]. Drop the iterator to stop traversal.
+    fn within_coord_iter(&self, coord: &impl CoordTrait<T = N>, r: N) -> impl Iterator<Item = u32> {
+        self.within_iter(coord.x(), coord.y(), r)
+    }
+
     /// Access the root node of the KDTree for manual traversal.
     fn root(&self) -> Node<'_, N, Self> {
         Node::from_root(self)
     }
+}
+
+// Each pending subtree uses inclusive bounds. A partially scanned leaf resumes
+// at its next point, including when it contains many thousands of points.
+fn query_iter<'a, N: IndexableNum>(
+    tree: &'a impl KDTreeIndex<N>,
+    contains: impl Fn(N, N) -> bool + 'a,
+    branches: impl Fn(usize, N) -> (bool, bool) + 'a,
+) -> impl Iterator<Item = u32> + 'a {
+    let coords = tree.coords();
+    let indices = tree.indices();
+    let node_size = tree.node_size() as usize;
+    let mut stack = TinyVec::<[(usize, usize, usize); 16]>::new();
+    if let Some(right) = indices.len().checked_sub(1) {
+        stack.push((0, right, 0));
+    }
+    let mut leaf = 0..0;
+    std::iter::from_fn(move || loop {
+        for i in leaf.by_ref() {
+            if contains(coords[2 * i], coords[2 * i + 1]) {
+                return Some(indices.get(i) as u32);
+            }
+        }
+        let (left, right, axis) = stack.pop()?;
+        if right - left <= node_size {
+            leaf = left..right + 1;
+            continue;
+        }
+        let mid = left + (right - left) / 2;
+        let x = coords[2 * mid];
+        let y = coords[2 * mid + 1];
+        let (visit_left, visit_right) = branches(axis, if axis == 0 { x } else { y });
+        if visit_left {
+            stack.push((left, mid - 1, 1 - axis));
+        }
+        if visit_right {
+            stack.push((mid + 1, right, 1 - axis));
+        }
+        if contains(x, y) {
+            return Some(indices.get(mid) as u32);
+        }
+    })
 }
 
 impl<N: IndexableNum> KDTreeIndex<N> for KDTree<N> {

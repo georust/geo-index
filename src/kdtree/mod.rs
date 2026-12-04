@@ -9,6 +9,9 @@
 //! Use [`KDTreeIndex::range`] to search a KDTree given a bounding box query. Use
 //! [`KDTreeIndex::within`] to search a KDTree given a point and radius.
 //!
+//! Use [`KDTreeIndex::range_iter`] or [`KDTreeIndex::within_iter`] to consume
+//! hits incrementally. Dropping the iterator stops the query between hits.
+//!
 //! ### Persisting
 //!
 //! You can use [`KDTree::into_inner`] to access the underlying `Vec<u8>` it contains.

@@ -9,6 +9,11 @@
 //! Use [`RTreeIndex::search`] to search an RTree given a bounding box query or
 //! [`RTreeIndex::neighbors`] to find the nearest neighbors from a point.
 //!
+//! Each query also has an iterator variant. For example,
+//! `tree.search_iter(min_x, min_y, max_x, max_y).take(100)` stops after 100 hits.
+//! Dropping a cursor releases its traversal state. A single call to `next()` can
+//! still visit many nodes, especially for a neighbor query with loose distance bounds.
+//!
 //! ### Persisting
 //!
 //! You can use [`RTree::into_inner`] to access the underlying `Vec<u8>` it contains.
