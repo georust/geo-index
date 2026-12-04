@@ -38,24 +38,29 @@ neighbor paths measured about 6–7% slower than the baseline.
 ## Borrowed slice queries
 
 The following measurements use the same grid and machine. Each of the first
-three timings produces an owned `Vec<u32>`. The slice cursor appends each batch
-with `Indices::extend_vec`. The last column measures obtaining the first borrowed
+four timings produces an owned `Vec<u32>`. The slice cursor appends each batch
+with `Indices::extend_vec`. The buffered cursor fills a reusable 64-ID buffer
+and appends each batch to the vector. The last column measures obtaining the first borrowed
 slice and dropping the cursor, including setup.
 
 ```sh
 cargo bench --bench query_cursors -- slice_queries --warm-up-time 0.5 --measurement-time 1 --sample-size 20 --noplot
 ```
 
-| Query | Hits | Bulk Vec | Item cursor to Vec | Slice cursor to Vec | First slice |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| R-tree box | 65,536 | 73.8 µs | 177 µs | 3.11 µs | 11 ns |
-| R-tree box | 16,384 | 20.1 µs | 46.7 µs | 15.1 µs | 70.8 ns |
-| R-tree box | 16 | 177 ns | 233 ns | 127 ns | 45.9 ns |
-| KD-tree range | 65,536 | 84.2 µs | 175 µs | 63.7 µs | 10.2 ns |
-| KD-tree range | 16,384 | 22.1 µs | 45.9 µs | 20.9 µs | 25.7 ns |
-| KD-tree range | 16 | 326 ns | 472 ns | 484 ns | 38.2 ns |
-| KD-tree radius | 65,536 | 95.1 µs | 180 µs | 66.6 µs | 10.7 ns |
-| KD-tree radius | 12,853 | 22.1 µs | 43.8 µs | 22.7 µs | 18.9 ns |
+| Query | Hits | Bulk Vec | Item cursor to Vec | Slice cursor to Vec | 64-ID buffer to Vec | First slice |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| R-tree box | 65,536 | 73.8 µs | 177 µs | 3.11 µs | 12.8 µs | 11 ns |
+| R-tree box | 16,384 | 20.1 µs | 46.7 µs | 15.1 µs | 9.91 µs | 70.8 ns |
+| R-tree box | 16 | 177 ns | 233 ns | 127 ns | 122 ns | 45.9 ns |
+| KD-tree range | 65,536 | 84.2 µs | 175 µs | 63.7 µs | 64 µs | 10.2 ns |
+| KD-tree range | 16,384 | 22.1 µs | 45.9 µs | 20.9 µs | 21.2 µs | 25.7 ns |
+| KD-tree range | 16 | 326 ns | 472 ns | 484 ns | 380 ns | 38.2 ns |
+| KD-tree radius | 65,536 | 95.1 µs | 180 µs | 66.6 µs | 63.8 µs | 10.7 ns |
+| KD-tree radius | 12,853 | 22.1 µs | 43.8 µs | 22.7 µs | 22.6 µs | 18.9 ns |
+| R-tree, 4,096 tiny boxes | 46,214 total | 1.06 ms | 1.61 ms | 1.84 ms | 1.74 ms | — |
+
+The many-tiny-boxes row times the full set of queries described below, producing
+one vector per query.
 
 A box containing the R-tree root returns one borrowed slice. In that case,
 materializing the vector costs one allocation and a copy of the packed IDs.
@@ -69,23 +74,23 @@ yield IDs in distance order, which can interleave leaves.
 This workload indexes 65,536 boxes of size 0.25 × 0.25 on the 256 × 256 grid.
 Each iteration searches 4,096 distinct locations in a deterministic permuted
 order. Equal numbers of query windows have side lengths 0.25 (in a gap), 0.125,
-2, and 5. There are 1,024 misses and 46,214 hits. Each implementation sums the
-returned IDs. Index construction, query generation, and scratch allocation
+2, and 5. There are 1,024 misses and 46,214 hits. The two timing columns measure summing all IDs and collecting each query into an owned vector, respectively. Index construction, query generation, and scratch allocation
 are outside the timed loops. The benchmark also checks buffered results against
 the eager query for every window and counts nonempty deliveries outside timing.
 
 ```sh
 cargo bench --bench query_cursors -- tiny_boxes --sample-size 30 --measurement-time 2 --warm-up-time 1 --noplot
+cargo bench --bench query_cursors -- tiny_collect --sample-size 20 --measurement-time 1 --warm-up-time 0.5 --noplot
 ```
 
-| Consumer | Nonempty deliveries | Time for 4,096 queries |
-| --- | ---: | ---: |
-| Bulk Vec | 3,072 | 0.979 ms |
-| Item cursor | 46,214 | 1.218 ms |
-| Borrowed slices | 14,598 | 1.363 ms |
-| 4-ID buffer | 13,085 | 1.480 ms |
-| 16-ID buffer | 5,060 | 1.406 ms |
-| 64-ID buffer | 3,072 | 1.387 ms |
+| Consumer | Nonempty deliveries | Sum IDs, 4,096 queries | Collect a Vec per query |
+| --- | ---: | ---: | ---: |
+| Bulk Vec | 3,072 | 0.979 ms | 1.06 ms |
+| Item cursor | 46,214 | 1.218 ms | 1.61 ms |
+| Borrowed slices | 14,598 | 1.363 ms | 1.84 ms |
+| 4-ID buffer | 13,085 | 1.480 ms | 1.89 ms |
+| 16-ID buffer | 5,060 | 1.406 ms | 1.69 ms |
+| 64-ID buffer | 3,072 | 1.387 ms | 1.74 ms |
 
 On the same Apple M4 Pro, a 64-ID buffer cut consumer deliveries by 79%
 relative to borrowed slices. For this simple Rust sum the two timings were

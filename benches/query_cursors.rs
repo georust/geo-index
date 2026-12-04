@@ -6,6 +6,15 @@ use geo_index::kdtree::{KDTreeBuilder, KDTreeIndex};
 use geo_index::rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex};
 use std::hint::black_box;
 
+fn collect_buffered<'a>(runs: impl IndexSliceIterator<'a>, storage: &mut [u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cursor = runs.buffered(storage);
+    while let Some(ids) = cursor.next_batch() {
+        out.extend_from_slice(ids);
+    }
+    out
+}
+
 fn compare_slices<'a, I: Iterator<Item = u32>, S: Iterator<Item = Indices<'a>>>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     name: &str,
@@ -25,6 +34,10 @@ fn compare_slices<'a, I: Iterator<Item = u32>, S: Iterator<Item = Indices<'a>>>(
             }
             out
         })
+    });
+    let mut storage = [0; 64];
+    group.bench_function(format!("{name}/buffer_64"), |b| {
+        b.iter(|| collect_buffered(slices(), &mut storage))
     });
     group.bench_function(format!("{name}/first_slice"), |b| {
         b.iter(|| slices().next())
@@ -243,6 +256,35 @@ fn tiny_boxes(c: &mut Criterion) {
                 }
                 sum
             })
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("tiny_collect");
+    let mut compare = |name: &str, query: &mut dyn FnMut([f64; 4]) -> Vec<u32>| {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for &bounds in &queries {
+                    black_box(query(bounds));
+                }
+            })
+        });
+    };
+    compare("bulk", &mut |[x, y, r, t]| tree.search(x, y, r, t));
+    compare("items", &mut |[x, y, r, t]| {
+        tree.search_iter(x, y, r, t).collect()
+    });
+    compare("slices", &mut |[x, y, r, t]| {
+        let mut out = Vec::new();
+        for ids in tree.search_slices(x, y, r, t) {
+            ids.extend_vec(&mut out);
+        }
+        out
+    });
+    for capacity in capacities {
+        let mut storage = vec![0; capacity];
+        compare(&format!("buffer_{capacity}"), &mut |[x, y, r, t]| {
+            collect_buffered(tree.search_slices(x, y, r, t), &mut storage)
         });
     }
     group.finish();
