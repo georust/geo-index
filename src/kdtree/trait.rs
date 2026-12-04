@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use geo_traits::{CoordTrait, RectTrait};
 use tinyvec::TinyVec;
 
@@ -101,17 +103,22 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
 
     /// Lazily yields the results of [`Self::range`]. Drop the iterator to stop traversal.
     fn range_iter(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> impl Iterator<Item = u32> {
-        query_iter(
-            self,
-            move |x, y| x >= min_x && x <= max_x && y >= min_y && y <= max_y,
-            move |axis, value| {
-                if axis == 0 {
-                    (min_x <= value, max_x >= value)
-                } else {
-                    (min_y <= value, max_y >= value)
-                }
-            },
-        )
+        let indices = self.indices();
+        range_runs::<false, _>(self, min_x, min_y, max_x, max_y)
+            .map(move |run| indices.get(run.start) as u32)
+    }
+
+    /// Yields borrowed runs of matching insertion indices in the same order as [`Self::range`].
+    /// Internal pivots yield one index. Each leaf yields one slice per consecutive run.
+    fn range_slices(
+        &self,
+        min_x: N,
+        min_y: N,
+        max_x: N,
+        max_y: N,
+    ) -> impl Iterator<Item = Indices<'_>> {
+        let indices = self.indices();
+        range_runs::<true, _>(self, min_x, min_y, max_x, max_y).map(move |run| indices.slice(run))
     }
 
     /// Search the index for items within a given bounding box.
@@ -206,15 +213,15 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
 
     /// Lazily yields the results of [`Self::within`]. Drop the iterator to stop traversal.
     fn within_iter(&self, qx: N, qy: N, r: N) -> impl Iterator<Item = u32> {
-        let r2 = r * r;
-        query_iter(
-            self,
-            move |x, y| sq_dist(x, y, qx, qy) <= r2,
-            move |axis, value| {
-                let center = if axis == 0 { qx } else { qy };
-                (center - r <= value, center + r >= value)
-            },
-        )
+        let indices = self.indices();
+        within_runs::<false, _>(self, qx, qy, r).map(move |run| indices.get(run.start) as u32)
+    }
+
+    /// Yields borrowed runs of matching insertion indices in the same order as [`Self::within`].
+    /// Internal pivots yield one index. Each leaf yields one slice per consecutive run.
+    fn within_slices(&self, qx: N, qy: N, r: N) -> impl Iterator<Item = Indices<'_>> {
+        let indices = self.indices();
+        within_runs::<true, _>(self, qx, qy, r).map(move |run| indices.slice(run))
     }
 
     /// Search the index for items within a given radius.
@@ -238,25 +245,67 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
     }
 }
 
+fn range_runs<const BATCH: bool, N: IndexableNum>(
+    tree: &impl KDTreeIndex<N>,
+    min_x: N,
+    min_y: N,
+    max_x: N,
+    max_y: N,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    query_runs::<BATCH, _>(
+        tree,
+        move |x, y| x >= min_x && x <= max_x && y >= min_y && y <= max_y,
+        move |axis, value| {
+            if axis == 0 {
+                (min_x <= value, max_x >= value)
+            } else {
+                (min_y <= value, max_y >= value)
+            }
+        },
+    )
+}
+
+fn within_runs<const BATCH: bool, N: IndexableNum>(
+    tree: &impl KDTreeIndex<N>,
+    qx: N,
+    qy: N,
+    r: N,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    let r2 = r * r;
+    query_runs::<BATCH, _>(
+        tree,
+        move |x, y| sq_dist(x, y, qx, qy) <= r2,
+        move |axis, value| {
+            let center = if axis == 0 { qx } else { qy };
+            (center - r <= value, center + r >= value)
+        },
+    )
+}
+
 // Each pending subtree uses inclusive bounds. A partially scanned leaf resumes
 // at its next point, including when it contains many thousands of points.
-fn query_iter<'a, N: IndexableNum>(
+fn query_runs<'a, const BATCH: bool, N: IndexableNum>(
     tree: &'a impl KDTreeIndex<N>,
     contains: impl Fn(N, N) -> bool + 'a,
     branches: impl Fn(usize, N) -> (bool, bool) + 'a,
-) -> impl Iterator<Item = u32> + 'a {
+) -> impl Iterator<Item = Range<usize>> + 'a {
     let coords = tree.coords();
-    let indices = tree.indices();
     let node_size = tree.node_size() as usize;
     let mut stack = TinyVec::<[(usize, usize, usize); 16]>::new();
-    if let Some(right) = indices.len().checked_sub(1) {
+    if let Some(right) = (tree.num_items() as usize).checked_sub(1) {
         stack.push((0, right, 0));
     }
     let mut leaf = 0..0;
     std::iter::from_fn(move || loop {
-        for i in leaf.by_ref() {
+        while let Some(i) = leaf.next() {
             if contains(coords[2 * i], coords[2 * i + 1]) {
-                return Some(indices.get(i) as u32);
+                let end = if BATCH {
+                    leaf.find(|&j| !contains(coords[2 * j], coords[2 * j + 1]))
+                        .unwrap_or(leaf.end)
+                } else {
+                    i + 1
+                };
+                return Some(i..end);
             }
         }
         let (left, right, axis) = stack.pop()?;
@@ -275,7 +324,7 @@ fn query_iter<'a, N: IndexableNum>(
             stack.push((mid + 1, right, 1 - axis));
         }
         if contains(x, y) {
-            return Some(indices.get(mid) as u32);
+            return Some(mid..mid + 1);
         }
     })
 }

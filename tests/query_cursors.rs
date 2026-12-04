@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use geo_index::indices::Indices;
 use geo_index::kdtree::{KDTreeBuilder, KDTreeIndex, KDTreeRef};
 use geo_index::rtree::{sort::HilbertSort, NeighborsOptions, RTreeBuilder, RTreeIndex, RTreeRef};
 
@@ -19,10 +20,73 @@ fn resume_across_nodes_and_leaves() {
         let kd = KDTreeRef::<i32>::try_new(&kd_buf).unwrap();
         let rt = RTreeRef::<i32>::try_new(&rt_buf).unwrap();
         for (lo, hi) in [(0, 192), (36, 100), (192, 192), (200, 201)] {
+            check_batches(rt.search_slices(lo, lo, hi, hi), rt.search(lo, lo, hi, hi));
+            check_batches(kd.range_slices(lo, lo, hi, hi), kd.range(lo, lo, hi, hi));
+            check_batches(kd.within_slices(50, 50, hi), kd.within(50, 50, hi));
             check_resume(rt.search_iter(lo, lo, hi, hi), rt.search(lo, lo, hi, hi));
             check_resume(kd.range_iter(lo, lo, hi, hi), kd.range(lo, lo, hi, hi));
             check_resume(kd.within_iter(50, 50, hi), kd.within(50, 50, hi));
         }
+    }
+}
+
+fn check_batches<'a>(batches: impl Iterator<Item = Indices<'a>>, expected: Vec<u32>) {
+    let mut actual = Vec::new();
+    for batch in batches {
+        assert!(!batch.is_empty());
+        batch.extend_vec(&mut actual);
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn partial_leaves_yield_only_contiguous_hits() {
+    let mut rt = RTreeBuilder::new(7);
+    let mut kd = KDTreeBuilder::new(7);
+    for x in [5_i32, 0, 1, 5, 0, 5, 1] {
+        // The query touches the right edge of the rectangles at x=0.
+        rt.add(x, 0, x + 1, 1);
+        kd.add(x, 0);
+    }
+    let rt = rt.finish::<HilbertSort>();
+    let kd = kd.finish();
+    let expected = [vec![1, 2], vec![4], vec![6]];
+    let unpack = |batch: Indices<'_>| {
+        let mut ids = Vec::new();
+        batch.extend_vec(&mut ids);
+        ids
+    };
+    assert_eq!(
+        rt.search_slices(1, 0, 1, 1).map(unpack).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        kd.range_slices(0, 0, 1, 1).map(unpack).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        kd.within_slices(0, 0, 1).map(unpack).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn contained_rtree_yields_one_borrowed_slice_in_both_index_widths() {
+    for n in [1, 123, 65537] {
+        let mut builder = RTreeBuilder::new(n);
+        for i in 0..n {
+            builder.add(i, i, i, i);
+        }
+        let tree = builder.finish::<HilbertSort>();
+        let mut batches = tree.search_slices(0, 0, n, n);
+        let batch = batches.next().unwrap();
+        assert_eq!(batch.len(), n as usize);
+        match (tree.indices(), batch) {
+            (Indices::U16(ids), Indices::U16(hit)) => assert_eq!(ids.as_ptr(), hit.as_ptr()),
+            (Indices::U32(ids), Indices::U32(hit)) => assert_eq!(ids.as_ptr(), hit.as_ptr()),
+            _ => panic!("slice width differs from tree storage"),
+        }
+        assert_eq!(batches.next(), None);
     }
 }
 
@@ -97,6 +161,8 @@ fn empty_serialized_kdtree_has_no_hits() {
     buffer.truncate(8);
     buffer[4..8].copy_from_slice(&0_u32.to_ne_bytes());
     let tree = KDTreeRef::<i32>::try_new(&buffer).unwrap();
+    check_batches(tree.range_slices(-1, -1, 1, 1), vec![]);
+    check_batches(tree.within_slices(0, 0, 1), vec![]);
     check_resume(tree.range_iter(-1, -1, 1, 1), vec![]);
     check_resume(tree.within_iter(0, 0, 1), vec![]);
     assert!(tree.range(-1, -1, 1, 1).is_empty());

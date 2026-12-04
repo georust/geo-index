@@ -14,6 +14,10 @@
 //! Dropping a cursor releases its traversal state. A single call to `next()` can
 //! still visit many nodes, especially for a neighbor query with loose distance bounds.
 //!
+//! For batch consumers, [`RTreeIndex::search_slices`] borrows contiguous runs of
+//! insertion indices directly from the tree. A query containing the root returns
+//! all hits in one slice.
+//!
 //! ### Persisting
 //!
 //! You can use [`RTree::into_inner`] to access the underlying `Vec<u8>` it contains.

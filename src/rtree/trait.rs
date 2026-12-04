@@ -251,6 +251,76 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         })
     }
 
+    /// Yields borrowed, nonempty runs of insertion indices in search order.
+    /// A contained subtree yields one slice, including when it covers the whole tree.
+    /// Partially covered leaves yield consecutive matching runs. Dropping the iterator
+    /// stops traversal. Callers can also stop partway through a returned slice.
+    ///
+    /// ```
+    /// use geo_index::rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex};
+    ///
+    /// let mut builder = RTreeBuilder::new(2);
+    /// builder.add(0, 0, 1, 1);
+    /// builder.add(2, 2, 3, 3);
+    /// let tree = builder.finish::<HilbertSort>();
+    /// let mut batches = tree.search_slices(0, 0, 3, 3);
+    /// let mut ids = Vec::new();
+    /// batches.next().unwrap().extend_vec(&mut ids);
+    /// assert_eq!(ids, [0, 1]);
+    /// assert!(batches.next().is_none());
+    /// ```
+    fn search_slices(
+        &self,
+        min_x: N,
+        min_y: N,
+        max_x: N,
+        max_y: N,
+    ) -> impl Iterator<Item = Indices<'_>> {
+        let boxes = self.boxes();
+        let indices = self.indices();
+        let leaf_end = self.num_items() as usize;
+        let size = self.node_size() as usize;
+        let bounds = self.level_bounds();
+        let mut siblings = tinyvec::TinyVec::<[std::ops::Range<usize>; 8]>::new();
+        let count = boxes.len() / 4;
+        let mut nodes = count.saturating_sub(1)..count;
+        let intersects = move |i: usize| {
+            let b = &boxes[4 * i..4 * i + 4];
+            !(max_x < b[0] || max_y < b[1] || min_x > b[2] || min_y > b[3])
+        };
+        std::iter::from_fn(move || loop {
+            let Some(i) = nodes.next() else {
+                nodes = siblings.pop()?;
+                continue;
+            };
+            if !intersects(i) {
+                continue;
+            }
+            if i < leaf_end {
+                let end = nodes.find(|&j| !intersects(j)).unwrap_or(nodes.end);
+                return Some(indices.slice(i..end));
+            }
+            let start = indices.get(i) / 4;
+            let end = (start + size).min(upper_bound(start * 4, bounds) / 4);
+            let b = &boxes[4 * i..4 * i + 4];
+            if min_x <= b[0] && min_y <= b[1] && max_x >= b[2] && max_y >= b[3] {
+                if i == count - 1 {
+                    return Some(indices.slice(0..leaf_end));
+                }
+                // Each packed level stores children in parent order. Follow only
+                // the two boundary nodes to locate the entire run of leaf IDs.
+                let (mut left, mut right) = (start, end);
+                while left >= leaf_end {
+                    left = indices.get(left) / 4;
+                    let last = indices.get(right - 1) / 4;
+                    right = (last + size).min(upper_bound(last * 4, bounds) / 4);
+                }
+                return Some(indices.slice(left..right));
+            }
+            siblings.push(std::mem::replace(&mut nodes, start..end));
+        })
+    }
+
     /// Search an RTree given the provided bounding box.
     ///
     /// Results are the indexes of the inserted objects in insertion order.

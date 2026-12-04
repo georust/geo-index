@@ -12,6 +12,9 @@
 //! Use [`KDTreeIndex::range_iter`] or [`KDTreeIndex::within_iter`] to consume
 //! hits incrementally. Dropping the iterator stops the query between hits.
 //!
+//! [`KDTreeIndex::range_slices`] and [`KDTreeIndex::within_slices`] group
+//! consecutive matching points in a leaf into a single borrowed slice.
+//!
 //! ### Persisting
 //!
 //! You can use [`KDTree::into_inner`] to access the underlying `Vec<u8>` it contains.
