@@ -278,33 +278,38 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         max_x: N,
         max_y: N,
     ) -> impl Iterator<Item = Indices<'_>> {
-        let boxes = self.boxes();
+        let boxes: &[[N; 4]] = bytemuck::cast_slice(self.boxes());
         let indices = self.indices();
         let leaf_end = self.num_items() as usize;
         let size = self.node_size() as usize;
         let bounds = self.level_bounds();
         let mut siblings = tinyvec::TinyVec::<[std::ops::Range<usize>; 8]>::new();
-        let count = boxes.len() / 4;
+        let count = boxes.len();
         let mut nodes = count.saturating_sub(1)..count;
-        let intersects = move |i: usize| {
-            let b = &boxes[4 * i..4 * i + 4];
-            !(max_x < b[0] || max_y < b[1] || min_x > b[2] || min_y > b[3])
-        };
+        // Evaluating all four comparisons avoids short-circuit branches in a sibling scan.
+        let intersects =
+            move |b: &[N; 4]| !((max_x < b[0]) | (max_y < b[1]) | (min_x > b[2]) | (min_y > b[3]));
         std::iter::from_fn(move || loop {
-            let Some(i) = nodes.next() else {
+            let Some(offset) = boxes[nodes.clone()].iter().position(&intersects) else {
                 nodes = siblings.pop()?;
                 continue;
             };
-            if !intersects(i) {
-                continue;
-            }
+            let i = nodes.start + offset;
+            nodes.start = i + 1;
             if i < leaf_end {
-                let end = nodes.find(|&j| !intersects(j)).unwrap_or(nodes.end);
+                let run_len = boxes[nodes.clone()]
+                    .iter()
+                    .take_while(|b| intersects(b))
+                    .count();
+                let end = nodes.start + run_len;
+                nodes.start = (end + 1).min(nodes.end);
                 return Some(indices.slice(i..end));
             }
             let start = indices.get(i) / 4;
-            let end = (start + size).min(upper_bound(start * 4, bounds) / 4);
-            let b = &boxes[4 * i..4 * i + 4];
+            // Each suspended range is one ancestor, so we already know the child level.
+            let mut level = bounds.len() - 2 - siblings.len();
+            let end = (start + size).min(bounds[level] / 4);
+            let b = &boxes[i];
             if min_x <= b[0] && min_y <= b[1] && max_x >= b[2] && max_y >= b[3] {
                 if i == count - 1 {
                     return Some(indices.slice(0..leaf_end));
@@ -315,7 +320,8 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
                 while left >= leaf_end {
                     left = indices.get(left) / 4;
                     let last = indices.get(right - 1) / 4;
-                    right = (last + size).min(upper_bound(last * 4, bounds) / 4);
+                    level -= 1;
+                    right = (last + size).min(bounds[level] / 4);
                 }
                 return Some(indices.slice(left..right));
             }

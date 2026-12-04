@@ -49,15 +49,15 @@ cargo bench --bench query_cursors -- slice_queries --warm-up-time 0.5 --measurem
 
 | Query | Hits | Bulk Vec | Item cursor to Vec | Slice cursor to Vec | 64-ID buffer to Vec | First slice |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| R-tree box | 65,536 | 73.8 µs | 177 µs | 3.11 µs | 12.8 µs | 11 ns |
-| R-tree box | 16,384 | 20.1 µs | 46.7 µs | 15.1 µs | 9.91 µs | 70.8 ns |
-| R-tree box | 16 | 177 ns | 233 ns | 127 ns | 122 ns | 45.9 ns |
+| R-tree box | 65,536 | 75.6 µs | 181 µs | 3.12 µs | 19.3 µs | 10.6 ns |
+| R-tree box | 16,384 | 20.6 µs | 51 µs | 11.7 µs | 8.12 µs | 22.9 ns |
+| R-tree box | 16 | 191 ns | 240 ns | 57.1 ns | 64.9 ns | 17.6 ns |
 | KD-tree range | 65,536 | 84.2 µs | 175 µs | 63.7 µs | 64 µs | 10.2 ns |
 | KD-tree range | 16,384 | 22.1 µs | 45.9 µs | 20.9 µs | 21.2 µs | 25.7 ns |
 | KD-tree range | 16 | 326 ns | 472 ns | 484 ns | 380 ns | 38.2 ns |
 | KD-tree radius | 65,536 | 95.1 µs | 180 µs | 66.6 µs | 63.8 µs | 10.7 ns |
 | KD-tree radius | 12,853 | 22.1 µs | 43.8 µs | 22.7 µs | 22.6 µs | 18.9 ns |
-| R-tree, 4,096 tiny boxes | 46,214 total | 1.06 ms | 1.61 ms | 1.84 ms | 1.74 ms | — |
+| R-tree, 4,096 tiny boxes | 46,214 total | 1.121 ms | 1.700 ms | 1.097 ms | 0.922 ms | — |
 
 The many-tiny-boxes row times the full set of queries described below, producing
 one vector per query.
@@ -74,26 +74,40 @@ yield IDs in distance order, which can interleave leaves.
 This workload indexes 65,536 boxes of size 0.25 × 0.25 on the 256 × 256 grid.
 Each iteration searches 4,096 distinct locations in a deterministic permuted
 order. Equal numbers of query windows have side lengths 0.25 (in a gap), 0.125,
-2, and 5. There are 1,024 misses and 46,214 hits. The two timing columns measure summing all IDs and collecting each query into an owned vector, respectively. Index construction, query generation, and scratch allocation
-are outside the timed loops. The benchmark also checks buffered results against
-the eager query for every window and counts nonempty deliveries outside timing.
+2, and 5. There are 1,024 misses and 46,214 hits. Each timed iteration sums the IDs
+or produces one owned vector per query. Tree construction, query generation,
+and scratch allocation happen outside the timed loops. Before timing, every
+buffer size is checked against the eager query for all 4,096 windows.
 
 ```sh
-cargo bench --bench query_cursors -- tiny_boxes --sample-size 30 --measurement-time 2 --warm-up-time 1 --noplot
-cargo bench --bench query_cursors -- tiny_collect --sample-size 20 --measurement-time 1 --warm-up-time 0.5 --noplot
+cargo bench --bench query_cursors -- 'slice_queries/box_|tiny_(collect|boxes)/' --sample-size 30 --measurement-time 2 --warm-up-time 0.6 --noplot
 ```
 
-| Consumer | Nonempty deliveries | Sum IDs, 4,096 queries | Collect a Vec per query |
-| --- | ---: | ---: | ---: |
-| Bulk Vec | 3,072 | 0.979 ms | 1.06 ms |
-| Item cursor | 46,214 | 1.218 ms | 1.61 ms |
-| Borrowed slices | 14,598 | 1.363 ms | 1.84 ms |
-| 4-ID buffer | 13,085 | 1.480 ms | 1.89 ms |
-| 16-ID buffer | 5,060 | 1.406 ms | 1.69 ms |
-| 64-ID buffer | 3,072 | 1.387 ms | 1.74 ms |
+| Consumer | Nonempty deliveries | Sum IDs | Collect a Vec per query | Collect before traversal change |
+| --- | ---: | ---: | ---: | ---: |
+| Bulk Vec | 3,072 | 1.140 ms | 1.121 ms | 1.004 ms |
+| Item cursor | 46,214 | 1.227 ms | 1.700 ms | — |
+| Borrowed slices | 14,598 | 0.558 ms | 1.097 ms | — |
+| 1-ID buffer | 46,214 | 0.953 ms | 1.462 ms | 1.997 ms |
+| 4-ID buffer | 13,085 | 0.794 ms | 1.281 ms | 1.871 ms |
+| 8-ID buffer | 8,071 | 0.826 ms | 1.154 ms | 1.781 ms |
+| 12-ID buffer | 5,063 | 0.773 ms | 1.021 ms | 1.646 ms |
+| 16-ID buffer | 5,060 | 0.773 ms | 0.990 ms | 1.834 ms |
+| 24-ID buffer | 4,063 | 0.761 ms | 0.931 ms | 1.677 ms |
+| 32-ID buffer | 4,060 | 0.749 ms | 0.934 ms | 1.564 ms |
+| 36-ID buffer | 3,072 | 0.759 ms | 0.908 ms | 1.597 ms |
+| 64-ID buffer | 3,072 | 0.784 ms | 0.922 ms | 1.565 ms |
 
-On the same Apple M4 Pro, a 64-ID buffer cut consumer deliveries by 79%
-relative to borrowed slices. For this simple Rust sum the two timings were
-close (Criterion intervals of 1.364–1.412 ms buffered and 1.337–1.393 ms
-borrowed). The buffer coalesces results within each query. Its capacity also
-determines how many hits can accumulate before control returns to the caller.
+Both sweeps used the same workload and machine. The before column used the
+slice traversal from `47f3c40` with the expanded benchmark harness.
+The optimized R-tree cursor scans contiguous sibling boxes, evaluates all four
+intersection comparisons together, and uses stack depth to find the child
+level boundary. KD-tree rows above retain their earlier measurements.
+
+At most 36 boxes match one window in this fixture. Capacities 36 and 64 both
+deliver every nonempty query in one batch. Below 36, some queries require
+multiple batches and their output vectors can grow repeatedly.
+
+As a control, reserving the known maximum of 36 output IDs on the first hit took 0.893 ms with a 4-ID buffer and 0.846 ms with a 64-ID buffer. These controls use fixture-specific knowledge. The main table grows the output vector on demand.
+
+Criterion estimated 0.895–0.921 ms for 36 IDs and 0.900–0.954 ms for 64 IDs (95% intervals).

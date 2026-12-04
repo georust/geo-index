@@ -40,6 +40,21 @@ fn check_batches<'a>(batches: impl Iterator<Item = Indices<'a>>, expected: Vec<u
 }
 
 #[test]
+fn slice_search_clips_the_last_subtree_at_each_level() {
+    // Fanout three leaves an incomplete right edge and enough levels to spill
+    // the inline stack. These windows mix contained and partial subtrees.
+    let n = 20_003;
+    let mut builder = RTreeBuilder::new_with_node_size(n, 3);
+    for i in 0..n {
+        builder.add(i, 0, i, 1);
+    }
+    let tree = builder.finish::<HilbertSort>();
+    for lo in [1, n / 3, n - 243, n - 2, n] {
+        check_batches(tree.search_slices(lo, 0, n, 1), tree.search(lo, 0, n, 1));
+    }
+}
+
+#[test]
 fn partial_leaves_yield_only_contiguous_hits() {
     let mut rt = RTreeBuilder::new(7);
     let mut kd = KDTreeBuilder::new(7);

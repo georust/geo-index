@@ -183,13 +183,13 @@ fn tiny_boxes(c: &mut Criterion) {
     // Count deliveries separately so instrumentation stays outside the timed loops.
     let mut hits = 0;
     let mut borrowed_runs = 0;
-    let mut batches = [0; 3];
-    let capacities = [4, 16, 64];
+    const CAPACITIES: [usize; 9] = [1, 4, 8, 12, 16, 24, 32, 36, 64];
+    let mut batches = [0; CAPACITIES.len()];
     for &[x, y, r, t] in &queries {
         let expected = tree.search(x, y, r, t);
         hits += expected.len();
         borrowed_runs += tree.search_slices(x, y, r, t).count();
-        for (count, capacity) in batches.iter_mut().zip(capacities) {
+        for (count, capacity) in batches.iter_mut().zip(CAPACITIES) {
             let mut storage = [0; 64];
             let mut cursor = tree
                 .search_slices(x, y, r, t)
@@ -204,7 +204,7 @@ fn tiny_boxes(c: &mut Criterion) {
             assert!(remaining.is_empty());
         }
     }
-    eprintln!("tiny_boxes: {hits} hits, {borrowed_runs} borrowed runs, {batches:?} batches for capacities {capacities:?}");
+    eprintln!("tiny_boxes: {hits} hits, {borrowed_runs} borrowed runs, {batches:?} batches for capacities {CAPACITIES:?}");
     let mut group = c.benchmark_group("tiny_boxes");
     group.throughput(criterion::Throughput::Elements(queries.len() as u64));
     group.bench_function("bulk", |b| {
@@ -243,7 +243,7 @@ fn tiny_boxes(c: &mut Criterion) {
                 .sum::<u64>()
         })
     });
-    for capacity in capacities {
+    for capacity in CAPACITIES {
         let mut storage = vec![0; capacity];
         group.bench_function(format!("buffer_{capacity}"), |b| {
             b.iter(|| {
@@ -281,10 +281,27 @@ fn tiny_boxes(c: &mut Criterion) {
         }
         out
     });
-    for capacity in capacities {
+    for capacity in CAPACITIES {
         let mut storage = vec![0; capacity];
         compare(&format!("buffer_{capacity}"), &mut |[x, y, r, t]| {
             collect_buffered(tree.search_slices(x, y, r, t), &mut storage)
+        });
+    }
+    // On this fixture every query has at most 36 hits. Reserve once on the
+    // first hit to isolate the cost of growing the output across batches.
+    for capacity in [4, 16, 36, 64] {
+        let mut storage = vec![0; capacity];
+        compare(&format!("reserved_{capacity}"), &mut |[x, y, r, t]| {
+            let mut cursor = tree.search_slices(x, y, r, t).buffered(&mut storage);
+            let Some(first) = cursor.next_batch() else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(36);
+            out.extend_from_slice(first);
+            while let Some(batch) = cursor.next_batch() {
+                out.extend_from_slice(batch);
+            }
+            out
         });
     }
     group.finish();
