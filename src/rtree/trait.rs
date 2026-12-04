@@ -255,6 +255,8 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
     /// A contained subtree yields one slice, including when it covers the whole tree.
     /// Partially covered leaves yield consecutive matching runs. Dropping the iterator
     /// stops traversal. Callers can also stop partway through a returned slice.
+    /// Use [`IndexSliceIterator::buffered`](crate::indices::IndexSliceIterator::buffered)
+    /// to combine short runs into fixed-capacity batches of `u32` IDs.
     ///
     /// ```
     /// use geo_index::rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex};

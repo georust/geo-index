@@ -168,3 +168,43 @@ fn empty_serialized_kdtree_has_no_hits() {
     assert!(tree.range(-1, -1, 1, 1).is_empty());
     assert!(tree.within(0, 0, 1).is_empty());
 }
+
+#[test]
+fn buffered_indices_join_split_widen_and_stop_without_read_ahead() {
+    use geo_index::indices::IndexSliceIterator;
+    let runs = [
+        Indices::U16(&[65535]),
+        Indices::U32(&[100000, 2, 3, 4, 5, 6]),
+        Indices::U16(&[]),
+        Indices::U16(&[7]),
+    ];
+
+    let visited = Cell::new(0);
+    let mut storage = [0; 3];
+    let mut cursor = runs
+        .into_iter()
+        .inspect(|_| visited.set(visited.get() + 1))
+        .buffered(&mut storage);
+    assert_eq!(visited.get(), 0);
+    assert_eq!(cursor.next_batch(), Some(&[65535, 100000, 2][..]));
+    assert_eq!(visited.get(), 2);
+    assert_eq!(cursor.next_batch(), Some(&[3, 4, 5][..]));
+    assert_eq!(visited.get(), 2);
+    assert_eq!(cursor.next_batch(), Some(&[6, 7][..]));
+    assert_eq!(cursor.next_batch(), None);
+    assert_eq!(cursor.next_batch(), None);
+
+    let mut single = [0; 1];
+    let mut cursor = runs.into_iter().buffered(&mut single);
+    for id in [65535, 100000, 2, 3, 4, 5, 6, 7] {
+        assert_eq!(cursor.next_batch(), Some(&[id][..]));
+    }
+    assert_eq!(cursor.next_batch(), None);
+}
+
+#[test]
+#[should_panic(expected = "index batch buffer must be nonempty")]
+fn buffered_indices_reject_empty_buffer() {
+    use geo_index::indices::IndexSliceIterator;
+    let _ = std::iter::empty::<Indices<'_>>().buffered(&mut []);
+}

@@ -63,3 +63,32 @@ The quarter-grid box exercises both contained subtrees and partially covered
 leaves. KD-tree range and radius queries check leaf coordinates before yielding
 a run. Internal pivots can yield singleton batches. Nearest-neighbor queries
 yield IDs in distance order, which can interleave leaves.
+
+## Many tiny R-tree queries
+
+This workload indexes 65,536 boxes of size 0.25 × 0.25 on the 256 × 256 grid.
+Each iteration searches 4,096 distinct locations in a deterministic permuted
+order. Equal numbers of query windows have side lengths 0.25 (in a gap), 0.125,
+2, and 5. There are 1,024 misses and 46,214 hits. Each implementation sums the
+returned IDs. Index construction, query generation, and scratch allocation
+are outside the timed loops. The benchmark also checks buffered results against
+the eager query for every window and counts nonempty deliveries outside timing.
+
+```sh
+cargo bench --bench query_cursors -- tiny_boxes --sample-size 30 --measurement-time 2 --warm-up-time 1 --noplot
+```
+
+| Consumer | Nonempty deliveries | Time for 4,096 queries |
+| --- | ---: | ---: |
+| Bulk Vec | 3,072 | 0.979 ms |
+| Item cursor | 46,214 | 1.218 ms |
+| Borrowed slices | 14,598 | 1.363 ms |
+| 4-ID buffer | 13,085 | 1.480 ms |
+| 16-ID buffer | 5,060 | 1.406 ms |
+| 64-ID buffer | 3,072 | 1.387 ms |
+
+On the same Apple M4 Pro, a 64-ID buffer cut consumer deliveries by 79%
+relative to borrowed slices. For this simple Rust sum the two timings were
+close (Criterion intervals of 1.364–1.412 ms buffered and 1.337–1.393 ms
+borrowed). The buffer coalesces results within each query. Its capacity also
+determines how many hits can accumulate before control returns to the caller.

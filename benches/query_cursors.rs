@@ -1,7 +1,7 @@
 use criterion::{
     criterion_group, criterion_main, measurement::WallTime, BenchmarkGroup, Criterion,
 };
-use geo_index::indices::Indices;
+use geo_index::indices::{IndexSliceIterator, Indices};
 use geo_index::kdtree::{KDTreeBuilder, KDTreeIndex};
 use geo_index::rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex};
 use std::hint::black_box;
@@ -144,5 +144,109 @@ fn queries(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, queries);
+// A permutation supplies distinct query locations without timing a random generator.
+fn tiny_boxes(c: &mut Criterion) {
+    let mut builder = RTreeBuilder::new(65536);
+    for y in 0..256 {
+        for x in 0..256 {
+            let (x, y) = (f64::from(x), f64::from(y));
+            builder.add(x, y, x + 0.25, y + 0.25);
+        }
+    }
+    let tree = builder.finish::<HilbertSort>();
+    let queries: Vec<_> = (0..4096_u32)
+        .map(|i| {
+            let pos = i.wrapping_mul(40503).wrapping_add(17) & 65535;
+            let x = f64::from(pos & 255);
+            let y = f64::from(pos >> 8);
+            match i % 4 {
+                0 => [x + 0.5, y + 0.5, x + 0.75, y + 0.75],
+                1 => [x, y, x + 0.125, y + 0.125],
+                2 => [x, y, x + 2., y + 2.],
+                _ => [x, y, x + 5., y + 5.],
+            }
+        })
+        .collect();
+    // Count deliveries separately so instrumentation stays outside the timed loops.
+    let mut hits = 0;
+    let mut borrowed_runs = 0;
+    let mut batches = [0; 3];
+    let capacities = [4, 16, 64];
+    for &[x, y, r, t] in &queries {
+        let expected = tree.search(x, y, r, t);
+        hits += expected.len();
+        borrowed_runs += tree.search_slices(x, y, r, t).count();
+        for (count, capacity) in batches.iter_mut().zip(capacities) {
+            let mut storage = [0; 64];
+            let mut cursor = tree
+                .search_slices(x, y, r, t)
+                .buffered(&mut storage[..capacity]);
+            let mut remaining = expected.as_slice();
+            while let Some(ids) = cursor.next_batch() {
+                let (head, tail) = remaining.split_at(ids.len());
+                assert_eq!(ids, head);
+                remaining = tail;
+                *count += 1;
+            }
+            assert!(remaining.is_empty());
+        }
+    }
+    eprintln!("tiny_boxes: {hits} hits, {borrowed_runs} borrowed runs, {batches:?} batches for capacities {capacities:?}");
+    let mut group = c.benchmark_group("tiny_boxes");
+    group.throughput(criterion::Throughput::Elements(queries.len() as u64));
+    group.bench_function("bulk", |b| {
+        b.iter(|| {
+            queries
+                .iter()
+                .map(|&[x, y, r, t]| {
+                    tree.search(x, y, r, t)
+                        .into_iter()
+                        .map(u64::from)
+                        .sum::<u64>()
+                })
+                .sum::<u64>()
+        })
+    });
+    group.bench_function("items", |b| {
+        b.iter(|| {
+            queries
+                .iter()
+                .map(|&[x, y, r, t]| tree.search_iter(x, y, r, t).map(u64::from).sum::<u64>())
+                .sum::<u64>()
+        })
+    });
+    group.bench_function("slices", |b| {
+        b.iter(|| {
+            queries
+                .iter()
+                .map(|&[x, y, r, t]| {
+                    tree.search_slices(x, y, r, t)
+                        .map(|run| match run {
+                            Indices::U32(ids) => ids.iter().copied().map(u64::from).sum::<u64>(),
+                            Indices::U16(ids) => ids.iter().copied().map(u64::from).sum::<u64>(),
+                        })
+                        .sum::<u64>()
+                })
+                .sum::<u64>()
+        })
+    });
+    for capacity in capacities {
+        let mut storage = vec![0; capacity];
+        group.bench_function(format!("buffer_{capacity}"), |b| {
+            b.iter(|| {
+                let mut sum = 0_u64;
+                for &[x, y, r, t] in &queries {
+                    let mut batches = tree.search_slices(x, y, r, t).buffered(&mut storage);
+                    while let Some(ids) = batches.next_batch() {
+                        sum += ids.iter().copied().map(u64::from).sum::<u64>();
+                    }
+                }
+                sum
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, queries, tiny_boxes);
 criterion_main!(benches);

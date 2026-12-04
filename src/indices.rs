@@ -145,3 +145,76 @@ impl Indices<'_> {
         }
     }
 }
+
+/// Extension for batching insertion-index slices into caller-provided storage.
+pub trait IndexSliceIterator<'a>: Iterator<Item = Indices<'a>> + Sized {
+    /// Copy successive runs into `buffer`, widening 16-bit indices as needed.
+    /// Each batch except the last fills the buffer. A smaller buffer gives the
+    /// consumer more opportunities to cancel. Dropping the cursor stops traversal.
+    ///
+    /// # Panics
+    /// Panics if the buffer is empty.
+    ///
+    /// ```
+    /// use geo_index::indices::IndexSliceIterator;
+    /// use geo_index::rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex};
+    ///
+    /// let mut builder = RTreeBuilder::new(3);
+    /// for x in 0..3 { builder.add(x, 0, x, 0); }
+    /// let tree = builder.finish::<HilbertSort>();
+    /// let mut storage = [0; 2];
+    /// let mut hits = tree.search_slices(0, 0, 2, 0).buffered(&mut storage);
+    /// assert_eq!(hits.next_batch(), Some(&[0, 1][..]));
+    /// assert_eq!(hits.next_batch(), Some(&[2][..]));
+    /// assert_eq!(hits.next_batch(), None);
+    /// ```
+    fn buffered(self, buffer: &mut [u32]) -> BufferedIndices<'a, '_, Self> {
+        assert!(!buffer.is_empty(), "index batch buffer must be nonempty");
+        BufferedIndices {
+            source: self.fuse(),
+            pending: Indices::U32(&[]),
+            buffer,
+        }
+    }
+}
+
+impl<'a, I: Iterator<Item = Indices<'a>>> IndexSliceIterator<'a> for I {}
+
+/// A cursor that combines consecutive index runs in a reusable buffer.
+pub struct BufferedIndices<'a, 'buf, I: Iterator<Item = Indices<'a>>> {
+    source: std::iter::Fuse<I>,
+    pending: Indices<'a>,
+    buffer: &'buf mut [u32],
+}
+
+impl<'a, I: Iterator<Item = Indices<'a>>> BufferedIndices<'a, '_, I> {
+    /// Return the populated part of the buffer, or `None` at exhaustion.
+    /// The returned slice borrows this cursor until the consumer releases it.
+    pub fn next_batch(&mut self) -> Option<&[u32]> {
+        let mut written = 0;
+        while written < self.buffer.len() {
+            if self.pending.is_empty() {
+                let Some(run) = self.source.next() else { break };
+                self.pending = run;
+            }
+            let n = self.pending.len().min(self.buffer.len() - written);
+            let dst = &mut self.buffer[written..written + n];
+            self.pending = match self.pending {
+                Indices::U16(ids) => {
+                    let (head, tail) = ids.split_at(n);
+                    for (out, &id) in dst.iter_mut().zip(head) {
+                        *out = u32::from(id);
+                    }
+                    Indices::U16(tail)
+                }
+                Indices::U32(ids) => {
+                    let (head, tail) = ids.split_at(n);
+                    dst.copy_from_slice(head);
+                    Indices::U32(tail)
+                }
+            };
+            written += n;
+        }
+        (written != 0).then_some(&self.buffer[..written])
+    }
+}
