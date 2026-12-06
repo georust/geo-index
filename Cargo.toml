@@ -43,3 +43,7 @@ harness = false
 name = "distance"
 harness = false
 required-features = ["use-geo_0_31"]
+
+[[bench]]
+name = "query_cursors"
+harness = false

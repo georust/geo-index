@@ -2,6 +2,12 @@
 
 **This is the changelog for the core Rust library**. There's a [separate changelog](./python/CHANGELOG.md) for the Python bindings.
 
+## Unreleased
+
+### Added
+
+- Add lazy iterators for R-tree box and nearest-neighbor queries and KD-tree range and radius queries. Callers can stop traversal early by dropping the iterator. For batched results, `search_slices`, `range_slices`, and `within_slices` yield borrowed runs of insertion indices, and `IndexSliceIterator::buffered` combines runs in a caller-provided `u32` buffer.
+
 ## [0.4.0] - 2026-09-09
 
 ### Breaking
