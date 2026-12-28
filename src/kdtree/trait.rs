@@ -136,6 +136,13 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
                 let [x, y] = [x, y].map(|v| v.to_f64().unwrap());
                 if r2.is_normal() {
                     sq_dist(x, y, cx, cy) <= r2
+                } else if radius.is_subnormal() {
+                    // Compare in units of 2^-1074 so hypot cannot round an outside point
+                    // back onto the boundary. After the bounds checks both magnitudes
+                    // fit in 52 bits, so the sum of their squares fits in u128.
+                    let [dx, dy, r] =
+                        [x - cx, y - cy, radius].map(|v| u128::from(v.abs().to_bits()));
+                    dx <= r && dy <= r && dx * dx + dy * dy <= r * r
                 } else {
                     // Squaring a tiny or huge radius can lose the entire comparison.
                     (x - cx).hypot(y - cy) <= radius.abs()

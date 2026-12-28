@@ -217,6 +217,15 @@ fn radius_search_small_distances() {
 }
 
 #[test]
+fn radius_search_smallest_subnormal() {
+    let r = f64::from_bits(1);
+    let mut builder = KDTreeBuilder::new(2);
+    builder.add(r, 0.);
+    builder.add(r, r);
+    assert_eq!(builder.finish().within(0., 0., r), [0]);
+}
+
+#[test]
 fn radius_search_large_distances() {
     // The split point and a leaf are both outside the circle.
     let mut builder = KDTreeBuilder::<f64>::new_with_node_size(5, 2);
