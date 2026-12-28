@@ -201,6 +201,69 @@ fn range_search() {
 }
 
 #[test]
+fn radius_search_small_distances() {
+    let mut builder = KDTreeBuilder::<f64>::new(3);
+    builder.add(0., 0.);
+    builder.add(0., 1e-308);
+    builder.add(0., 2e-308);
+    let tree = builder.finish();
+    assert_eq!(tree.within(0., 0., 1e-308), [0, 1]);
+    assert_eq!(tree.within(0., 0., 0.), [0]);
+
+    // The nonzero subnormal squares round to the same value.
+    let mut builder = KDTreeBuilder::<f64>::new(1);
+    builder.add(1.00001e-160, 0.);
+    assert!(builder.finish().within(0., 0., 1e-160).is_empty());
+}
+
+#[test]
+fn radius_search_large_distances() {
+    // The split point and a leaf are both outside the circle.
+    let mut builder = KDTreeBuilder::<f64>::new_with_node_size(5, 2);
+    builder.add(-1e200, 0.);
+    builder.add(-5e199, 0.);
+    builder.add(0., 2e200);
+    builder.add(5e199, 0.);
+    builder.add(1e200, 1e200);
+    let mut ids = builder.finish().within(0., 0., 1e200);
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1, 3]);
+}
+
+#[test]
+fn radius_search_f32() {
+    for r in [1e-30_f32, 1e30] {
+        let mut builder = KDTreeBuilder::new(2);
+        builder.add(r, 0.);
+        builder.add(r, r);
+        assert_eq!(builder.finish().within(0., 0., r), [0]);
+    }
+}
+
+#[test]
+fn radius_search_integer_distances() {
+    let mut builder = KDTreeBuilder::<u32>::new(3);
+    builder.add(0, 0);
+    builder.add(u32::MAX, 0);
+    builder.add(u32::MAX, 1);
+    let tree = builder.finish();
+    assert_eq!(tree.within(0, 0, u32::MAX), [0, 1]);
+    assert_eq!(tree.within(0, 0, 1), [0]);
+    assert_eq!(tree.within(1, 0, 1), [0]);
+}
+
+#[test]
+fn radius_search_integer_bounds() {
+    let mut builder = KDTreeBuilder::<i8>::new_with_node_size(5, 2);
+    for x in 123..=127 {
+        builder.add(x, 0);
+    }
+    let mut ids = builder.finish().within(127, 0, 2);
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 4]);
+}
+
+#[test]
 fn radius_search() {
     let kdbush = make_index();
 

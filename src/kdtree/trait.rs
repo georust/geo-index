@@ -127,7 +127,25 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
         stack.push(0);
 
         let mut result: Vec<u32> = vec![];
-        let r2 = r * r;
+        // All supported coordinates (including 32-bit integers) fit exactly in f64.
+        // Widen before computing the split bounds so q +/- r cannot wrap.
+        let [cx, cy, radius] = [qx, qy, r].map(|v| v.to_f64().unwrap());
+        let r2 = radius * radius;
+        let in_radius = |x: N, y: N| {
+            if matches!(N::TYPE_INDEX, f32::TYPE_INDEX | f64::TYPE_INDEX) {
+                let [x, y] = [x, y].map(|v| v.to_f64().unwrap());
+                if r2.is_normal() {
+                    sq_dist(x, y, cx, cy) <= r2
+                } else {
+                    // Squaring a tiny or huge radius can lose the entire comparison.
+                    (x - cx).hypot(y - cy) <= radius.abs()
+                }
+            } else {
+                // Two squared 32-bit differences can require 65 bits.
+                let [x, y, qx, qy, r] = [x, y, qx, qy, r].map(|v| v.to_i128().unwrap());
+                sq_dist(x, y, qx, qy) <= r * r
+            }
+        };
 
         // recursively search for items within radius in the kd-sorted arrays
         while !stack.is_empty() {
@@ -138,7 +156,7 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
             // if we reached "tree node", search linearly
             if right - left <= node_size as usize {
                 for i in left..=right {
-                    if sq_dist(coords[2 * i], coords[2 * i + 1], qx, qy) <= r2 {
+                    if in_radius(coords[2 * i], coords[2 * i + 1]) {
                         result.push(indices.get(i).try_into().unwrap());
                     }
                 }
@@ -151,20 +169,20 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
             // include the middle item if it's in range
             let x = coords[2 * m];
             let y = coords[2 * m + 1];
-            if sq_dist(x, y, qx, qy) <= r2 {
+            if in_radius(x, y) {
                 result.push(indices.get(m).try_into().unwrap());
             }
 
             // queue search in halves that intersect the query
-            let lte = if axis == 0 { qx - r <= x } else { qy - r <= y };
-            if lte {
+            let (center, split) = if axis == 0 { (cx, x) } else { (cy, y) };
+            let split = split.to_f64().unwrap();
+            if center - radius <= split {
                 stack.push(left);
                 stack.push(m - 1);
                 stack.push(1 - axis);
             }
 
-            let gte = if axis == 0 { qx + r >= x } else { qy + r >= y };
-            if gte {
+            if center + radius >= split {
                 stack.push(m + 1);
                 stack.push(right);
                 stack.push(1 - axis);
@@ -218,7 +236,7 @@ impl<N: IndexableNum> KDTreeIndex<N> for KDTreeRef<'_, N> {
 }
 
 #[inline]
-pub(crate) fn sq_dist<N: IndexableNum>(ax: N, ay: N, bx: N, by: N) -> N {
+pub(crate) fn sq_dist<N: num_traits::Num + Copy>(ax: N, ay: N, bx: N, by: N) -> N {
     let dx = ax - bx;
     let dy = ay - by;
     dx * dx + dy * dy
