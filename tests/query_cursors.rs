@@ -164,6 +164,33 @@ fn empty_buffer() {
 }
 
 #[test]
+#[should_panic(expected = "chunk size must be positive")]
+fn zero_chunk_size() {
+    let tree = RTreeBuilder::<i32>::new(0).finish::<HilbertSort>();
+    let _ = tree.search_batches(0, 0, 1, 1).as_chunks(0);
+}
+
+#[test]
+fn configured_chunks_resume_a_ranked_query() {
+    let mut builder = RTreeBuilder::new(6);
+    for x in 0..6 {
+        builder.add(x, 0, x, 0);
+    }
+    let tree = builder.finish::<HilbertSort>();
+    let mut query = tree.neighbors_with_callbacks_batches(
+        NeighborsOptions::all(),
+        |bbox| bbox[0],
+        |_, bbox| Some(bbox[0]),
+    );
+    assert_eq!(query.next_batch(&mut [(0, 0)]), Some(&[(0, 0)][..]));
+    let mut chunks = query.as_chunks(2);
+    assert_eq!(chunks.next_chunk(), Some(&[(1, 1), (2, 2)][..]));
+    assert_eq!(chunks.next_chunk(), Some(&[(3, 3), (4, 4)][..]));
+    assert_eq!(chunks.next_chunk(), Some(&[(5, 5)][..]));
+    assert_eq!(chunks.next_chunk(), None);
+}
+
+#[test]
 fn ranked_batches_preserve_limits_and_order() {
     let mut builder = RTreeBuilder::new_with_node_size(17, 3);
     for x in (0..17).rev() {

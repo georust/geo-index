@@ -11,7 +11,9 @@ python generate_data.py
 Run `cargo bench --bench query_cursors -- --sample-size 20 --warm-up-time 0.3 --measurement-time 1 --noplot`.
 The small-window workload queries 4,096 permuted locations on a grid of 65,536 boxes. It
 includes 1,024 misses and 46,214 total hits. The largest window matches 36 boxes.
-Scratch storage is reused, and collecting starts with an empty output vector for each query.
+These timings use `next_batch` with scratch storage reused across queries. Collecting starts
+with an empty output vector for each query. The `as_chunks(size)` adapter allocates its
+scratch buffer once per cursor and reuses it for every chunk.
 
 | IDs per batch | Nonempty batches across all small windows | Sum IDs | Collect one Vec per window | Collect whole R-tree |
 |---:|---:|---:|---:|---:|
