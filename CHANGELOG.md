@@ -8,6 +8,10 @@
 
 - Fix false matches in `KDTreeIndex::within` for very small or large radii and prevent integer overflow in distance and search bounds calculations.
 
+### Performance
+
+- Speed up R-tree bounding-box searches by scanning sibling boxes together and copying the indices of fully contained subtrees in bulk.
+
 ## [0.4.0] - 2026-09-09
 
 ### Breaking
