@@ -7,6 +7,8 @@ use geo_index::{
 };
 use std::hint::black_box;
 
+const BOX_BATCH_SIZES: [usize; 9] = [1, 8, 16, 24, 32, 36, 48, 64, 128];
+
 fn collect(mut query: impl QueryBatches<Item = u32>) -> Vec<u32> {
     let mut out = Vec::new();
     while let Some(ids) = query.next_batch() {
@@ -52,7 +54,15 @@ fn queries(c: &mut Criterion) {
             }
         })
     });
-    for size in [1, 16, 32, 36, 64] {
+    for size in BOX_BATCH_SIZES {
+        group.bench_function(format!("first_{size}"), |b| {
+            b.iter(|| {
+                for &[x, y, r, t] in &queries {
+                    let mut query = tree.search_batches(x, y, r, t).as_chunks(size);
+                    black_box(query.next_batch());
+                }
+            })
+        });
         group.bench_function(format!("collect_{size}"), |b| {
             b.iter(|| {
                 for &[x, y, r, t] in &queries {
@@ -60,6 +70,8 @@ fn queries(c: &mut Criterion) {
                 }
             })
         });
+    }
+    for size in [1, 16, 32, 36, 64] {
         group.bench_function(format!("sum_{size}"), |b| {
             b.iter(|| {
                 let mut sum = 0_u64;
@@ -74,6 +86,19 @@ fn queries(c: &mut Criterion) {
         });
     }
     group.finish();
+    let mut group = c.benchmark_group("quarter_grid");
+    for size in BOX_BATCH_SIZES {
+        let query = || tree.search_batches(61., 61., 188., 188.).as_chunks(size);
+        group.bench_function(format!("first_{size}"), |b| {
+            b.iter(|| {
+                let mut cursor = query();
+                black_box(cursor.next_batch());
+            })
+        });
+        group.bench_function(format!("collect_{size}"), |b| b.iter(|| collect(query())));
+    }
+    group.finish();
+
     let mut kd = KDTreeBuilder::new(256 * 256);
     for y in 0..256 {
         for x in 0..256 {

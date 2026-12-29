@@ -141,3 +141,55 @@ export RAYON_NUM_THREADS=1
 taskset -c 4 cargo bench --locked --bench query_cursors -- 'vec_queries/box_|small_windows/eager$|whole_grid/box_first_36' --warm-up-time 0.3 --measurement-time 1 --sample-size 30 --noplot
 taskset -c 4 cargo bench --locked --bench box_search -- 'quarter_grid_(first_batch|count)' --warm-up-time 0.3 --measurement-time 1 --sample-size 30 --noplot
 ```
+
+## Choosing the R-tree box batch minimum
+
+On the tuned cursor at `f4b52d0`, 36 is a useful default for callers that both
+stream and collect. It was the smallest tested minimum to return all 3,072
+nonempty small windows in one batch. Increasing it to 48 saved about 2 ns per
+small-window collection and added 121 ns to the first quarter-grid batch.
+
+| Minimum IDs | Small first | Small collect | Small windows complete in first batch | Quarter first | Quarter collect | Quarter batches |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 144 ns | 328 ns | 1,027 | 71 ns | 6.76 µs | 310 |
+| 8 | 194 ns | 320 ns | 1,054 | 86 ns | 6.88 µs | 163 |
+| 16 | 212 ns | 302 ns | 2,073 | 183 ns | 6.59 µs | 105 |
+| 24 | 220 ns | 292 ns | 2,081 | 186 ns | 6.97 µs | 86 |
+| 32 | 232 ns | 288 ns | 2,084 | 197 ns | 6.58 µs | 71 |
+| 36 | 241 ns | 269 ns | 3,072 | 198 ns | 6.61 µs | 67 |
+| 48 | 244 ns | 267 ns | 3,072 | 319 ns | 6.47 µs | 58 |
+| 64 | 248 ns | 273 ns | 3,072 | 327 ns | 6.68 µs | 47 |
+| 128 | 245 ns | 273 ns | 3,072 | 499 ns | 5.96 µs | 37 |
+
+For early exit, `as_chunks(1)` delivered the first two quarter-grid IDs in
+71 ns. For throughput, `as_chunks(128)` delivered 128 IDs in 499 ns and
+collected the full quarter grid in 5.96 µs. Minimum 36 delivered 36 IDs in
+198 ns and collected the same IDs in 6.61 µs. Quarter-grid collection varied
+between runs (6.40–7.15 µs at 36 and 5.95–6.37 µs at 128).
+
+The first-batch benchmark creates a cursor, calls `next_batch()` once and drops
+the cursor. Collection creates a cursor and copies every batch into a fresh
+`Vec<u32>`. Small-window timings are per-query means over 4,096 permuted
+windows, including 1,024 misses, with at most 36 hits per window. The quarter
+grid has 16,384 hits. Both workloads use 32-bit IDs. Each table entry is the
+median of three Criterion point estimates on the Ryzen 9 5900X with rustc
+1.98.0, pinned to CPU 4 with the size order varied between runs.
+
+Changing the compiled default also changes the initial scratch reservation. A
+separate release build for each candidate measured the same consumers without
+an `as_chunks` override (median of three runs, 25 samples per run). With 128
+compiled in, quarter-grid collection gained about 4% over 36 and time to the
+first batch more than doubled. This supports keeping 36 as the default and
+selecting a larger minimum for callers that usually drain large results.
+
+| Compiled default | Small first | Small collect | Quarter first | Quarter collect |
+|---:|---:|---:|---:|---:|
+| 8 | 188 ns | 321 ns | 85 ns | 7.38 µs |
+| 36 | 233 ns | 266 ns | 200 ns | 6.67 µs |
+| 128 | 245 ns | 265 ns | 421 ns | 6.43 µs |
+
+Run the nine-size `as_chunks` comparison with the following command.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 4 cargo bench --locked --bench query_cursors -- '(small_windows|quarter_grid)/(first|collect)_[0-9]+$' --warm-up-time 0.25 --measurement-time 0.8 --sample-size 30 --noplot
+```
