@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use bytemuck::{cast_slice, cast_slice_mut};
+
 use crate::indices::MutableIndices;
 use crate::IndexableNum;
 
@@ -62,7 +64,7 @@ where
 /// (`Vec<(u32, u32)>`) without extra allocation.
 pub(super) trait PermIndices {
     fn len(&self) -> usize;
-    fn get(&self, i: usize) -> u32;
+    fn gather<T: Copy>(&self, src: &[T]) -> Vec<T>;
 }
 
 impl PermIndices for &mut [u32] {
@@ -72,20 +74,20 @@ impl PermIndices for &mut [u32] {
     }
 
     #[inline]
-    fn get(&self, i: usize) -> u32 {
-        self[i]
+    fn gather<T: Copy>(&self, src: &[T]) -> Vec<T> {
+        self.iter().map(|&idx| src[idx as usize]).collect()
     }
 }
 
-impl<T> PermIndices for &mut [(T, u32)] {
+impl<K> PermIndices for &mut [(K, u32)] {
     #[inline]
     fn len(&self) -> usize {
-        <[(T, u32)]>::len(self)
+        <[(K, u32)]>::len(self)
     }
 
     #[inline]
-    fn get(&self, i: usize) -> u32 {
-        self[i].1
+    fn gather<T: Copy>(&self, src: &[T]) -> Vec<T> {
+        self.iter().map(|&(_, idx)| src[idx as usize]).collect()
     }
 }
 
@@ -114,22 +116,20 @@ fn do_apply_permutation<N: IndexableNum, I: Copy, P: PermIndices>(
     indices: &mut [I],
 ) {
     let n = perm.len();
-
-    let mut new_boxes: Vec<N> = Vec::with_capacity(n * 4);
-    let mut new_indices: Vec<I> = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let src = perm.get(i) as usize;
-        let bs = src * 4;
-        new_boxes.push(boxes[bs]);
-        new_boxes.push(boxes[bs + 1]);
-        new_boxes.push(boxes[bs + 2]);
-        new_boxes.push(boxes[bs + 3]);
-        new_indices.push(indices[src]);
+    if n <= 1 {
+        return;
     }
 
-    boxes[..n * 4].copy_from_slice(&new_boxes);
-    indices[..n].copy_from_slice(&new_indices);
+    {
+        let src_boxes: &[[N; 4]] = cast_slice(&boxes[..n * 4]);
+        let new_boxes = perm.gather(src_boxes);
+        let dst_boxes: &mut [[N; 4]] = cast_slice_mut(&mut boxes[..n * 4]);
+        dst_boxes.copy_from_slice(&new_boxes);
+    }
+    {
+        let new_indices = perm.gather(&indices[..n]);
+        indices[..n].copy_from_slice(&new_indices);
+    }
 }
 
 #[cfg(test)]
