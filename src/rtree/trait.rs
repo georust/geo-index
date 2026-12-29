@@ -5,6 +5,7 @@ use std::collections::BinaryHeap;
 use geo_0_31::Geometry;
 use geo_traits::{CoordTrait, RectTrait};
 
+use crate::batches::{collect_ids, collect_ranked};
 use crate::error::Result;
 use crate::indices::Indices;
 use crate::r#type::IndexableNum;
@@ -165,7 +166,7 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
     ///
     /// Returns the original insertion indices in packed leaf order.
     fn search(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> Vec<u32> {
-        super::search::search(self, [min_x, min_y, max_x, max_y])
+        collect_ids(self.search_batches(min_x, min_y, max_x, max_y))
     }
 
     /// Returns matching insertion IDs in batches, in the same order as [`Self::search`].
@@ -228,16 +229,7 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         max_results: Option<usize>,
         max_distance: Option<N>,
     ) -> Vec<u32> {
-        let options = NeighborsOptions {
-            k: max_results,
-            max_distance,
-            include_tie_breakers: false,
-        };
-        let simple_distance = SimpleSquaredDistance;
-        self.neighbors_with_simple_distance(x, y, options, &simple_distance)
-            .into_iter()
-            .map(|(idx, _dist)| idx)
-            .collect()
+        collect_ids(self.neighbors_batches(x, y, max_results, max_distance))
     }
 
     /// Returns batches in the same order as [`Self::neighbors`]. Drop the cursor to stop traversal.
@@ -278,19 +270,7 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         options: NeighborsOptions<N>,
         distance_metric: &M,
     ) -> Vec<(u32, N)> {
-        let (bounds, item) = point_callbacks(x, y, distance_metric);
-        self.neighbors_with_callbacks(
-            NeighborsOptions {
-                max_distance: Some(
-                    options
-                        .max_distance
-                        .unwrap_or(distance_metric.max_distance()),
-                ),
-                ..options
-            },
-            bounds,
-            item,
-        )
+        collect_ranked(self.neighbors_with_simple_distance_batches(x, y, options, distance_metric))
     }
 
     /// Returns batches in the same order as [`Self::neighbors_with_simple_distance`]. Drop the cursor to stop traversal.
@@ -378,7 +358,7 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         B: FnMut([N; 4]) -> D,
         I: FnMut(u32, [N; 4]) -> Option<D>,
     {
-        ranked_neighbors(self, options, bbox_distance, item_distance).collect()
+        collect_ranked(self.neighbors_with_callbacks_batches(options, bbox_distance, item_distance))
     }
 
     /// Returns batches in the same order as [`Self::neighbors_with_callbacks`]. Drop the cursor to stop traversal.
@@ -568,19 +548,12 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         distance_metric: &M,
         accessor: &A,
     ) -> Vec<(u32, N)> {
-        let (bounds, item) = geometry_callbacks(query_geometry, distance_metric, accessor);
-        self.neighbors_with_callbacks(
-            NeighborsOptions {
-                max_distance: Some(
-                    options
-                        .max_distance
-                        .unwrap_or(distance_metric.max_distance()),
-                ),
-                ..options
-            },
-            bounds,
-            item,
-        )
+        collect_ranked(self.neighbors_geometry_batches(
+            query_geometry,
+            options,
+            distance_metric,
+            accessor,
+        ))
     }
 
     /// Returns batches in the same order as [`Self::neighbors_geometry`]. Drop the cursor to stop traversal.
@@ -708,7 +681,6 @@ impl<N: IndexableNum> SimpleDistanceMetric<N> for SimpleSquaredDistance {
     }
 }
 
-// Keep the metric adapters identical for eager and streaming queries.
 #[allow(clippy::type_complexity)]
 fn point_callbacks<N: IndexableNum, M: SimpleDistanceMetric<N> + ?Sized>(
     x: N,

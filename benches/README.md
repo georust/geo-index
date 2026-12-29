@@ -61,3 +61,40 @@ On the separate 32-bit fixture at a minimum of 36, collecting 4,096 small window
 took 1.461 ms with native-width batches versus 1.520 ms previously. Collecting
 the whole tree took 4.21 µs versus 4.09 µs. Both versions already borrowed
 contiguous 32-bit runs directly.
+
+## Vec-returning queries through the batch cursor
+
+The following measurements call the public Vec-returning methods. They include
+output allocation and collection. The baseline is `4011816`, immediately before
+these methods started consuming the default batch cursor. Both revisions used
+the same Criterion harness, release profile, Ryzen 9 5900X, and rustc 1.98.0.
+Run the comparison workloads with the command below.
+
+```sh
+cargo bench --locked --bench query_cursors -- 'vec_queries/|small_windows/eager$' --warm-up-time 0.4 --measurement-time 1.2 --sample-size 30 --noplot
+```
+
+| Query | Previous Vec implementation | Vec via cursor | Elapsed time change |
+|---|---:|---:|---:|
+| R-tree box, 4,096 small windows | 1.108 ms | 1.514 ms | +36.6% |
+| R-tree box, whole grid | 4.082 µs | 4.019 µs | -1.5% |
+| R-tree box, quarter grid | 4.974 µs | 9 µs | +80.9% |
+| R-tree box, 16 hits | 132.1 ns | 103.5 ns | -21.7% |
+| R-tree box, whole 16-bit grid | 490.6 ns | 515.5 ns | +5.1% |
+| R-tree box, 16-bit strip | 1.047 µs | 1.502 µs | +43.4% |
+| KD-tree range, whole grid | 136.2 µs | 117.6 µs | -13.6% |
+| KD-tree range, quarter grid | 37.41 µs | 35.78 µs | -4.4% |
+| KD-tree range, 16 hits | 380.3 ns | 383.8 ns | +0.9% |
+| KD-tree radius, whole grid | 128.2 µs | 104.8 µs | -18.3% |
+| KD-tree radius, 13 hits | 617.2 ns | 771.9 ns | +25.1% |
+| R-tree nearest, 8 IDs | 1.797 µs | 1.839 µs | +2.3% |
+| R-tree nearest, all IDs | 3.662 ms | 3.507 ms | -4.2% |
+| R-tree ranked callbacks, 8 pairs | 1.85 µs | 1.812 µs | -2.1% |
+| R-tree ranked callbacks, all pairs | 3.721 ms | 3.569 ms | -4.1% |
+
+The main grid has 65,536 items. The packed 16-bit grid has 8,192 and its two-row
+strip matches 256. The quarter-grid box query covers 16,384 items across both full
+and partial subtrees. The whole-grid box query still copies one contiguous run
+directly into the result. The nearest-neighbor benchmarks use squared Euclidean
+distance and return 8 or 65,536 results. Percentages compare Criterion point
+estimates. Negative values mean less elapsed time.

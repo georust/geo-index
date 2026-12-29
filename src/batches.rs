@@ -70,6 +70,24 @@ pub trait QueryBatches {
     fn next_batch(&mut self) -> Option<<Self::Item as QueryItem>::Batch<'_>>;
 }
 
+pub(crate) fn collect_ids(mut cursor: impl QueryBatches<Item = u32>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    while let Some(batch) = cursor.next_batch() {
+        batch.extend_vec(&mut ids);
+    }
+    ids
+}
+
+pub(crate) fn collect_ranked<D: crate::IndexableNum>(
+    mut cursor: impl QueryBatches<Item = (u32, D)>,
+) -> Vec<(u32, D)> {
+    let mut results = Vec::new();
+    while let Some(batch) = cursor.next_batch() {
+        results.extend_from_slice(batch);
+    }
+    results
+}
+
 struct Batches<S: BatchSource> {
     source: S,
     minimum: usize,

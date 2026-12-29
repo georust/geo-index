@@ -5,21 +5,6 @@ use tinyvec::TinyVec;
 use super::RTreeIndex;
 use crate::{indices::Indices, IndexableNum};
 
-pub(super) fn search<N: IndexableNum>(tree: &impl RTreeIndex<N>, query: [N; 4]) -> Vec<u32> {
-    let search = BoxSearch::new(tree, query);
-    let mut results = Vec::new();
-    if let Some(root) = search.boxes.len().checked_sub(1) {
-        search.scan(root..root + 1, tree.num_levels() - 1, &mut results);
-    }
-    results
-}
-
-struct Leaves {
-    range: Range<usize>,
-    contained: bool,
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct BoxSearch<'a, N> {
     query: [N; 4],
     boxes: &'a [[N; 4]],
@@ -50,18 +35,12 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
         min_x <= b[0] && min_y <= b[1] && max_x >= b[2] && max_y >= b[3]
     }
 
-    fn leaf_groups(self) -> impl Iterator<Item = Leaves> + 'a {
+    fn runs(self) -> impl Iterator<Item = Range<usize>> + 'a {
         let mut siblings = TinyVec::<[Range<usize>; 8]>::new();
         let count = self.boxes.len();
         let leaf_end = self.level_bounds[0] / 4;
         let mut nodes = count.saturating_sub(1)..count;
         std::iter::from_fn(move || loop {
-            if nodes.start < leaf_end && !nodes.is_empty() {
-                return Some(Leaves {
-                    range: std::mem::take(&mut nodes),
-                    contained: false,
-                });
-            }
             let Some(offset) = self.boxes[nodes.clone()]
                 .iter()
                 .position(|b| self.intersects(b))
@@ -71,13 +50,20 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
             };
             let i = nodes.start + offset;
             nodes.start = i + 1;
+            if i < leaf_end {
+                // Return consecutive hits in this leaf group. Resume past the first miss.
+                let len = self.boxes[nodes.clone()]
+                    .iter()
+                    .take_while(|b| self.intersects(b))
+                    .count();
+                let end = nodes.start + len;
+                nodes.start = (end + 1).min(nodes.end);
+                return Some(i..end);
+            }
             // One suspended sibling range per ancestor, including empty ranges.
             let level = self.level_bounds.len() - 1 - siblings.len();
             if self.contains(&self.boxes[i]) {
-                return Some(Leaves {
-                    range: self.leaf_range(i, level),
-                    contained: true,
-                });
+                return Some(self.leaf_range(i, level));
             }
             siblings.push(std::mem::replace(
                 &mut nodes,
@@ -86,63 +72,8 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
         })
     }
 
-    fn runs(self) -> impl Iterator<Item = Range<usize>> + 'a {
-        self.leaf_groups().flat_map(move |leaves| {
-            let mut range = leaves.range;
-            std::iter::from_fn(move || {
-                if range.is_empty() {
-                    return None;
-                }
-                if leaves.contained {
-                    return Some(std::mem::take(&mut range));
-                }
-                let offset = self.boxes[range.clone()]
-                    .iter()
-                    .position(|b| self.intersects(b))?;
-                let start = range.start + offset;
-                let len = self.boxes[start + 1..range.end]
-                    .iter()
-                    .take_while(|b| self.intersects(b))
-                    .count();
-                let end = start + 1 + len;
-                range.start = (end + 1).min(range.end);
-                Some(start..end)
-            })
-        })
-    }
-
     pub(super) fn batches(self) -> impl crate::QueryBatches<Item = u32> + 'a {
         crate::batches::index_batches(self.indices, self.runs())
-    }
-
-    fn scan(&self, siblings: Range<usize>, level: usize, results: &mut Vec<u32>) {
-        let start = siblings.start;
-        let boxes = &self.boxes[siblings];
-        if level == 0 {
-            for (offset, b) in boxes.iter().enumerate() {
-                if self.intersects(b) {
-                    results.push(self.indices.get(start + offset) as u32);
-                }
-            }
-            return;
-        }
-
-        for (offset, b) in boxes.iter().enumerate() {
-            if self.intersects(b) {
-                let node = start + offset;
-                if self.contains(b) {
-                    let leaves = self.leaf_range(node, level);
-                    match self.indices {
-                        Indices::U16(ids) => {
-                            results.extend(ids[leaves].iter().copied().map(u32::from))
-                        }
-                        Indices::U32(ids) => results.extend_from_slice(&ids[leaves]),
-                    }
-                } else {
-                    self.scan(self.children(node..node + 1, level - 1), level - 1, results);
-                }
-            }
-        }
     }
 
     // Children of consecutive parents are contiguous. The last parent at a

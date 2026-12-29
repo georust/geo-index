@@ -6,7 +6,7 @@
 
 ### Added
 
-- Add batch cursors for R-tree box and nearest-neighbor queries and KD-tree range and radius queries. `next_batch()` returns `Indices` for ID queries. Box, range and radius queries borrow contiguous 16- or 32-bit IDs directly from the tree and combine short runs in native-width storage. `as_chunks(minimum)` configures the minimum batch size (default 36).
+- Add batch cursors for R-tree box and nearest-neighbor queries and KD-tree range and radius queries. `next_batch()` returns `Indices` for ID queries. Box, range and radius queries borrow contiguous 16- or 32-bit IDs directly from the tree and combine short runs in native-width storage. `as_chunks(minimum)` configures the minimum batch size (default 36). The existing Vec-returning queries collect from these same cursors.
 
 ### Fixed
 

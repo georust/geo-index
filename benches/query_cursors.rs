@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use geo_index::{
     indices::Indices,
     kdtree::{KDTreeBuilder, KDTreeIndex},
-    rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex},
+    rtree::{sort::HilbertSort, NeighborsOptions, RTreeBuilder, RTreeIndex},
     QueryBatches,
 };
 use std::hint::black_box;
@@ -81,6 +81,42 @@ fn queries(c: &mut Criterion) {
         }
     }
     let kd = kd.finish();
+    // Measure the public Vec-returning methods, including result allocation.
+    let mut group = c.benchmark_group("vec_queries");
+    for (name, lo, hi) in [
+        ("whole", 0., 256.),
+        ("quarter", 61., 188.),
+        ("small", 100., 103.),
+    ] {
+        group.bench_function(format!("box_{name}"), |b| {
+            b.iter(|| tree.search(lo, lo, hi, hi))
+        });
+        group.bench_function(format!("range_{name}"), |b| {
+            b.iter(|| kd.range(lo, lo, hi, hi))
+        });
+    }
+    for (name, r) in [("whole", 256.), ("small", 2.)] {
+        group.bench_function(format!("radius_{name}"), |b| {
+            b.iter(|| kd.within(128., 128., r))
+        });
+    }
+    for (name, k) in [("eight", Some(8)), ("all", None)] {
+        group.bench_function(format!("neighbors_{name}"), |b| {
+            b.iter(|| tree.neighbors(128., 128., k, None))
+        });
+        let options = k.map_or_else(NeighborsOptions::all, NeighborsOptions::k);
+        let distance = |[x0, y0, x1, y1]: [f64; 4]| {
+            let dx = 128. - 128_f64.clamp(x0, x1);
+            let dy = 128. - 128_f64.clamp(y0, y1);
+            dx * dx + dy * dy
+        };
+        group.bench_function(format!("ranked_pairs_{name}"), |b| {
+            b.iter(|| {
+                tree.neighbors_with_callbacks(options, distance, |_, bounds| Some(distance(bounds)))
+            })
+        });
+    }
+    group.finish();
     let mut group = c.benchmark_group("whole_grid");
     for size in [1, 16, 36, 64] {
         group.bench_function(format!("box_collect_{size}"), |b| {
@@ -109,6 +145,12 @@ fn queries(c: &mut Criterion) {
         }
     }
     let small_tree = builder.finish::<HilbertSort>();
+    c.bench_function("vec_queries/box_packed_u16_whole", |b| {
+        b.iter(|| small_tree.search(0, 0, 127, 63))
+    });
+    c.bench_function("vec_queries/box_packed_u16_strip", |b| {
+        b.iter(|| small_tree.search(0, 31, 127, 32))
+    });
     let mut group = c.benchmark_group("packed_u16");
     for (name, lo, hi, minimum) in [
         ("whole", 0, 63, 36),
