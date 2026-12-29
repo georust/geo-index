@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### Added
+
+- Add batch cursors for R-tree box and nearest-neighbor queries and KD-tree range and radius queries. Callers choose a buffer size and can stop between batches.
+
 ### Fixed
 
 - Fix false matches in `KDTreeIndex::within` for very small or large radii and prevent integer overflow in distance and search bounds calculations.

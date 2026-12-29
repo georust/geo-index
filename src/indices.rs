@@ -96,6 +96,13 @@ pub enum Indices<'a> {
 }
 
 impl<'a> Indices<'a> {
+    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::U16(ids) => Self::U16(&ids[range]),
+            Self::U32(ids) => Self::U32(&ids[range]),
+        }
+    }
+
     pub(crate) fn new(slice: &'a [u8], num_nodes: usize) -> Self {
         if num_nodes < 16384 {
             Self::U16(cast_slice(slice))
