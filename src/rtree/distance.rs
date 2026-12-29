@@ -10,7 +10,7 @@
 
 use crate::r#type::IndexableNum;
 use crate::rtree::r#trait::{axis_dist, SimpleDistanceMetric};
-use geo_0_31::algorithm::{Distance, Euclidean, Haversine};
+use geo_0_31::algorithm::{Distance, Euclidean, HaversineMeasure};
 use geo_0_31::{coord, Geometry, Point, Rect};
 
 pub use crate::rtree::r#trait::GeometryAccessor;
@@ -131,13 +131,17 @@ impl HaversineDistance {
     pub fn with_radius(earth_radius: f64) -> Self {
         Self { earth_radius }
     }
+
+    fn measure(&self) -> HaversineMeasure {
+        HaversineMeasure::new(self.earth_radius)
+    }
 }
 
 impl<N: IndexableNum> SimpleDistanceMetric<N> for HaversineDistance {
     fn distance(&self, lon1: N, lat1: N, lon2: N, lat2: N) -> N {
         let p1 = Point::new(lon1.to_f64().unwrap_or(0.0), lat1.to_f64().unwrap_or(0.0));
         let p2 = Point::new(lon2.to_f64().unwrap_or(0.0), lat2.to_f64().unwrap_or(0.0));
-        N::from_f64(Haversine.distance(p1, p2)).unwrap_or(N::max_value())
+        N::from_f64(self.measure().distance(p1, p2)).unwrap_or(N::max_value())
     }
 
     fn distance_to_bbox(
@@ -162,7 +166,7 @@ impl<N: IndexableNum> SimpleDistanceMetric<N> for HaversineDistance {
 
         let point = Point::new(lon_f, lat_f);
         let closest_point = Point::new(closest_lon, closest_lat);
-        N::from_f64(Haversine.distance(point, closest_point)).unwrap_or(N::max_value())
+        N::from_f64(self.measure().distance(point, closest_point)).unwrap_or(N::max_value())
     }
 }
 
@@ -172,7 +176,7 @@ impl<N: IndexableNum> DistanceMetric<N> for HaversineDistance {
         use geo_0_31::algorithm::Centroid;
         let c1 = geom1.centroid().unwrap_or(Point::new(0.0, 0.0));
         let c2 = geom2.centroid().unwrap_or(Point::new(0.0, 0.0));
-        N::from_f64(Haversine.distance(c1, c2)).unwrap_or(N::max_value())
+        N::from_f64(self.measure().distance(c1, c2)).unwrap_or(N::max_value())
     }
 }
 
@@ -230,6 +234,24 @@ mod tests {
         let distance = metric.distance(-74.0f64, 40.7f64, -0.1f64, 51.5f64);
         // Should be approximately 5585 km
         assert!((distance - 5585000.0f64).abs() < 50000.0f64);
+    }
+
+    #[test]
+    fn test_haversine_custom_radius() {
+        // A quarter of a great circle on a unit sphere
+        let metric = HaversineDistance::with_radius(1.0);
+        let expected = std::f64::consts::FRAC_PI_2;
+
+        let distance = metric.distance(0.0f64, 0.0, 90.0, 0.0);
+        assert!((distance - expected).abs() < 1e-10);
+
+        let distance = metric.distance_to_bbox(0.0f64, 0.0, 90.0, 0.0, 100.0, 0.0);
+        assert!((distance - expected).abs() < 1e-10);
+
+        let p1 = Geometry::Point(Point::new(0.0, 0.0));
+        let p2 = Geometry::Point(Point::new(90.0, 0.0));
+        let distance: f64 = metric.distance_to_geometry(&p1, &p2);
+        assert!((distance - expected).abs() < 1e-10);
     }
 
     #[test]
