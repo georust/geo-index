@@ -9,6 +9,10 @@
 - Fix false matches in `KDTreeIndex::within` for very small or large radii and prevent integer overflow in distance and search bounds calculations.
 - Use the `earth_radius` of `HaversineDistance`. It was ignored in favour of the mean radius (6371008.8 m), so distances with the default radius (6378137 m) grow by 0.11%.
 
+### Performance
+
+- Speed up R-tree bounding-box searches by scanning sibling boxes together and copying the indices of fully contained subtrees in bulk.
+
 ## [0.4.0] - 2026-09-09
 
 ### Breaking

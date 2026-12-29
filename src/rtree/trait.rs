@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::BinaryHeap;
 use std::vec;
 
 #[cfg(feature = "use-geo_0_31")]
@@ -163,64 +163,14 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
 
     /// Search an RTree given the provided bounding box.
     ///
-    /// Results are the indexes of the inserted objects in insertion order.
+    /// Returns the original insertion indices in packed leaf order.
     fn search(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> Vec<u32> {
-        let boxes = self.boxes();
-        let indices = self.indices();
-        if boxes.is_empty() {
-            return vec![];
-        }
-
-        let mut outer_node_index = boxes.len().checked_sub(4);
-
-        let mut queue = VecDeque::with_capacity(self.node_size() as usize);
-        let mut results = vec![];
-
-        while let Some(node_index) = outer_node_index {
-            // find the end index of the node
-            let end = (node_index + self.node_size() as usize * 4)
-                .min(upper_bound(node_index, self.level_bounds()));
-
-            // search through child nodes
-            for pos in (node_index..end).step_by(4) {
-                // Safety: pos was checked before to be within bounds
-                // Justification: avoiding bounds check improves performance by up to 30%
-                let (node_min_x, node_min_y, node_max_x, node_max_y) = unsafe {
-                    let node_min_x = *boxes.get_unchecked(pos);
-                    let node_min_y = *boxes.get_unchecked(pos + 1);
-                    let node_max_x = *boxes.get_unchecked(pos + 2);
-                    let node_max_y = *boxes.get_unchecked(pos + 3);
-                    (node_min_x, node_min_y, node_max_x, node_max_y)
-                };
-
-                // check if the query box disjoint with the node box
-                if max_x < node_min_x
-                    || max_y < node_min_y
-                    || min_x > node_max_x
-                    || min_y > node_max_y
-                {
-                    continue;
-                }
-
-                let index = indices.get(pos >> 2);
-
-                if node_index >= self.num_items() as usize * 4 {
-                    queue.push_back(index); // node; add it to the search queue
-                } else {
-                    // Since the max items of the index is u32, we can coerce to u32
-                    results.push(index.try_into().unwrap()); // leaf item
-                }
-            }
-
-            outer_node_index = queue.pop_front();
-        }
-
-        results
+        super::search::search(self, [min_x, min_y, max_x, max_y])
     }
 
     /// Search an RTree given the provided bounding box.
     ///
-    /// Results are the indexes of the inserted objects in insertion order.
+    /// Returns the original insertion indices in packed leaf order.
     fn search_rect(&self, rect: &impl RectTrait<T = N>) -> Vec<u32> {
         self.search(
             rect.min().x(),
