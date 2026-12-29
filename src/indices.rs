@@ -96,13 +96,6 @@ pub enum Indices<'a> {
 }
 
 impl<'a> Indices<'a> {
-    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
-        match self {
-            Self::U16(ids) => Self::U16(&ids[range]),
-            Self::U32(ids) => Self::U32(&ids[range]),
-        }
-    }
-
     pub(crate) fn new(slice: &'a [u8], num_nodes: usize) -> Self {
         if num_nodes < 16384 {
             Self::U16(cast_slice(slice))
@@ -113,6 +106,14 @@ impl<'a> Indices<'a> {
 }
 
 impl Indices<'_> {
+    /// Append insertion IDs to a vector, widening packed 16-bit IDs as needed.
+    pub fn extend_vec(self, out: &mut Vec<u32>) {
+        match self {
+            Self::U16(ids) => out.extend(ids.iter().copied().map(u32::from)),
+            Self::U32(ids) => out.extend_from_slice(ids),
+        }
+    }
+
     /// The number of indices in this byte slice
     pub fn len(&self) -> usize {
         match self {

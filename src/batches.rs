@@ -1,13 +1,43 @@
 //! Incremental tree query results.
+use std::ops::Range;
+
 use crate::indices::Indices;
 
 const DEFAULT_MIN_BATCH_SIZE: usize = 36;
 
-/// A resumable query that returns borrowed slices of results.
+/// The borrowed batch representation for a tree query result.
+pub trait QueryItem: Sized {
+    /// A packed ID slice or a slice of ranked (ID, distance) pairs.
+    type Batch<'a>
+    where
+        Self: 'a;
+
+    /// View results held in cursor-owned storage as a batch.
+    fn as_batch(items: &[Self]) -> Self::Batch<'_>;
+}
+
+impl QueryItem for u32 {
+    type Batch<'a> = Indices<'a>;
+
+    fn as_batch(items: &[Self]) -> Indices<'_> {
+        Indices::U32(items)
+    }
+}
+
+impl<D: crate::IndexableNum> QueryItem for (u32, D) {
+    type Batch<'a> = &'a [Self];
+
+    fn as_batch(items: &[Self]) -> &[Self] {
+        items
+    }
+}
+
+/// A resumable query that returns borrowed batches of results.
 ///
-/// Box, range and radius queries can lend an entire contiguous run of 32-bit IDs
-/// directly from the tree. Short runs and packed 16-bit IDs are collected into
-/// a reusable cursor-owned buffer. Ranked queries use the buffer for computed results.
+/// ID queries return [`Indices`]. Box, range and radius queries lend contiguous
+/// runs in the tree's native ID width and combine short runs into reusable storage
+/// of the same width. Nearest-neighbor IDs are computed in rank order as `u32`.
+/// Queries that include distances yield slices of (ID, distance) pairs.
 /// Each slice is valid until the next mutable use of the cursor.
 ///
 /// ```
@@ -17,13 +47,13 @@ const DEFAULT_MIN_BATCH_SIZE: usize = 36;
 /// for x in 0..3 { builder.add(x, 0, x, 0); }
 /// let tree = builder.finish::<HilbertSort>();
 /// let mut query = tree.search_batches(0, 0, 2, 0).as_chunks(2);
-/// assert_eq!(query.next_batch(), Some(&[0, 1][..]));
-/// assert_eq!(query.next_batch(), Some(&[2][..]));
+/// use geo_index::indices::Indices;
+/// assert_eq!(query.next_batch(), Some(Indices::U16(&[0, 1, 2])));
 /// assert_eq!(query.next_batch(), None);
 /// ```
 pub trait QueryBatches {
     /// An insertion ID, or an (ID, distance) pair for ranked queries.
-    type Item;
+    type Item: QueryItem;
 
     /// Set the minimum number of results per batch (default 36).
     /// A directly borrowed run may be larger. Only the final batch may be smaller.
@@ -37,13 +67,12 @@ pub trait QueryBatches {
         Self: Sized;
 
     /// Borrow the next nonempty slice, or return `None` at exhaustion.
-    fn next_batch(&mut self) -> Option<&[Self::Item]>;
+    fn next_batch(&mut self) -> Option<<Self::Item as QueryItem>::Batch<'_>>;
 }
 
 struct Batches<S: BatchSource> {
     source: S,
     minimum: usize,
-    scratch: Vec<S::Item>,
 }
 
 impl<S: BatchSource> Batches<S> {
@@ -51,7 +80,6 @@ impl<S: BatchSource> Batches<S> {
         Self {
             source,
             minimum: DEFAULT_MIN_BATCH_SIZE,
-            scratch: Vec::new(),
         }
     }
 }
@@ -65,101 +93,132 @@ impl<S: BatchSource> QueryBatches for Batches<S> {
         self
     }
 
-    fn next_batch(&mut self) -> Option<&[Self::Item]> {
-        self.scratch.clear();
-        self.source.batch(self.minimum, &mut self.scratch)
+    fn next_batch(&mut self) -> Option<<Self::Item as QueryItem>::Batch<'_>> {
+        self.source.batch(self.minimum)
     }
 }
 
 trait BatchSource {
-    type Item;
-    fn batch<'b>(
-        &'b mut self,
-        minimum: usize,
-        scratch: &'b mut Vec<Self::Item>,
-    ) -> Option<&'b [Self::Item]>;
+    type Item: QueryItem;
+    fn batch(&mut self, minimum: usize) -> Option<<Self::Item as QueryItem>::Batch<'_>>;
 }
 
 pub(crate) fn index_batches<'a>(
-    runs: impl Iterator<Item = Indices<'a>> + 'a,
+    ids: Indices<'a>,
+    runs: impl Iterator<Item = Range<usize>> + 'a,
 ) -> impl QueryBatches<Item = u32> + 'a {
+    let storage = match ids {
+        Indices::U16(ids) => IndexStorage::U16(PackedIds::new(ids)),
+        Indices::U32(ids) => IndexStorage::U32(PackedIds::new(ids)),
+    };
     Batches::new(IndexRuns {
+        storage,
         runs: runs.fuse(),
-        pending: Indices::U32(&[]),
+        pending: 0..0,
     })
 }
 
 struct IndexRuns<'a, I> {
+    storage: IndexStorage<'a>,
     runs: I,
-    pending: Indices<'a>,
+    pending: Range<usize>,
 }
 
-impl<'a, I: Iterator<Item = Indices<'a>>> BatchSource for IndexRuns<'a, I> {
+enum IndexStorage<'a> {
+    U16(PackedIds<'a, u16>),
+    U32(PackedIds<'a, u32>),
+}
+
+impl<I: Iterator<Item = Range<usize>>> BatchSource for IndexRuns<'_, I> {
     type Item = u32;
 
-    fn batch<'b>(&'b mut self, minimum: usize, scratch: &'b mut Vec<u32>) -> Option<&'b [u32]> {
-        let mut run = if self.pending.is_empty() {
-            self.runs.next()?
-        } else {
-            std::mem::replace(&mut self.pending, Indices::U32(&[]))
-        };
-
-        // Both tree traversals yield nonempty runs. A short last run can also
-        // be lent directly when there are no more IDs to combine with it.
-        if let Indices::U32(ids) = run {
-            if ids.len() >= minimum {
-                return Some(ids);
-            }
-            let Some(next) = self.runs.next() else {
-                return Some(ids);
-            };
-            scratch.reserve(minimum.min(DEFAULT_MIN_BATCH_SIZE));
-            scratch.extend_from_slice(ids);
-            run = next;
+    fn batch(&mut self, minimum: usize) -> Option<Indices<'_>> {
+        match &mut self.storage {
+            IndexStorage::U16(ids) => ids
+                .batch(&mut self.runs, &mut self.pending, minimum)
+                .map(Indices::U16),
+            IndexStorage::U32(ids) => ids
+                .batch(&mut self.runs, &mut self.pending, minimum)
+                .map(Indices::U32),
         }
-
-        loop {
-            // Finish the buffered batch in order, retaining the tail of a long
-            // run so that the next call can lend it directly.
-            let count = (minimum - scratch.len()).min(run.len());
-            self.pending = match run {
-                Indices::U32(ids) => {
-                    let (head, tail) = ids.split_at(count);
-                    scratch.extend_from_slice(head);
-                    Indices::U32(tail)
-                }
-                Indices::U16(ids) => {
-                    let (head, tail) = ids.split_at(count);
-                    scratch.extend(head.iter().copied().map(u32::from));
-                    Indices::U16(tail)
-                }
-            };
-            if scratch.len() == minimum {
-                break;
-            }
-            let Some(next) = self.runs.next() else { break };
-            run = next;
-        }
-        Some(scratch)
     }
 }
 
-pub(crate) fn item_batches<I: Iterator>(items: I) -> impl QueryBatches<Item = I::Item> {
-    Batches::new(RankedItems(items.fuse()))
+struct PackedIds<'a, T> {
+    ids: &'a [T],
+    scratch: Vec<T>,
 }
 
-struct RankedItems<I>(I);
+impl<'a, T: Copy> PackedIds<'a, T> {
+    fn new(ids: &'a [T]) -> Self {
+        Self {
+            ids,
+            scratch: Vec::new(),
+        }
+    }
 
-impl<I: Iterator> BatchSource for RankedItems<I> {
+    fn batch(
+        &mut self,
+        runs: &mut impl Iterator<Item = Range<usize>>,
+        pending: &mut Range<usize>,
+        minimum: usize,
+    ) -> Option<&[T]> {
+        let first = if pending.start == pending.end {
+            runs.next()?
+        } else {
+            std::mem::take(pending)
+        };
+        if first.len() >= minimum {
+            return Some(&self.ids[first]);
+        }
+        // A short final run can also be borrowed when there are no more IDs to combine.
+        let Some(mut next) = runs.next() else {
+            return Some(&self.ids[first]);
+        };
+        self.scratch.clear();
+        self.scratch.reserve(minimum.min(DEFAULT_MIN_BATCH_SIZE));
+        self.scratch.extend_from_slice(&self.ids[first]);
+        loop {
+            let needed = minimum - self.scratch.len();
+            if next.len() >= needed {
+                let split = next.start + needed;
+                self.scratch.extend_from_slice(&self.ids[next.start..split]);
+                *pending = split..next.end;
+                break;
+            }
+            self.scratch.extend_from_slice(&self.ids[next]);
+            let Some(run) = runs.next() else { break };
+            next = run;
+        }
+        Some(&self.scratch)
+    }
+}
+
+pub(crate) fn item_batches<I: Iterator>(items: I) -> impl QueryBatches<Item = I::Item>
+where
+    I::Item: QueryItem,
+{
+    Batches::new(RankedItems {
+        items: items.fuse(),
+        scratch: Vec::new(),
+    })
+}
+
+struct RankedItems<I: Iterator> {
+    items: I,
+    scratch: Vec<I::Item>,
+}
+
+impl<I: Iterator> BatchSource for RankedItems<I>
+where
+    I::Item: QueryItem,
+{
     type Item = I::Item;
 
-    fn batch<'b>(
-        &'b mut self,
-        minimum: usize,
-        scratch: &'b mut Vec<I::Item>,
-    ) -> Option<&'b [I::Item]> {
-        scratch.extend(self.0.by_ref().take(minimum));
-        (!scratch.is_empty()).then_some(scratch)
+    fn batch(&mut self, minimum: usize) -> Option<<Self::Item as QueryItem>::Batch<'_>> {
+        self.scratch.clear();
+        self.scratch.extend(self.items.by_ref().take(minimum));
+        (!self.scratch.is_empty()).then(|| I::Item::as_batch(&self.scratch))
     }
 }
 
@@ -169,32 +228,29 @@ mod tests {
 
     #[test]
     fn short_runs_fill_scratch_before_lending_the_remaining_long_run() {
-        let long = [3, 4, 5, 6, 7, 8, 9, 10];
-        let runs = [
-            Indices::U32(&[1, 2]),
-            Indices::U32(&long),
-            Indices::U32(&[11]),
-        ];
-        let mut query = index_batches(runs.into_iter()).as_chunks(4);
-        assert_eq!(query.next_batch().unwrap(), &[1, 2, 3, 4]);
-        let batch = query.next_batch().unwrap();
-        assert_eq!(batch, &long[2..]);
-        assert_eq!(batch.as_ptr(), long[2..].as_ptr());
-        assert_eq!(query.next_batch().unwrap(), &[11]);
+        let ids = [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 0, 100_000];
+        let mut query =
+            index_batches(Indices::U32(&ids), [0..2, 3..11, 12..13].into_iter()).as_chunks(4);
+        assert_eq!(query.next_batch(), Some(Indices::U32(&[1, 2, 3, 4])));
+        let Some(Indices::U32(batch)) = query.next_batch() else {
+            panic!("expected packed u32 IDs")
+        };
+        assert_eq!(batch, &ids[5..11]);
+        assert_eq!(batch.as_ptr(), ids[5..].as_ptr());
+        assert_eq!(query.next_batch(), Some(Indices::U32(&[100_000])));
         assert!(query.next_batch().is_none());
     }
 
     #[test]
-    fn packed_u16_ids_are_widened_into_reusable_scratch() {
-        let runs = [Indices::U16(&[0, 1, 2, 3, u16::MAX])];
-        let mut query = index_batches(runs.into_iter()).as_chunks(2);
-        let first = query.next_batch().unwrap();
-        assert_eq!(first, &[0, 1]);
-        let scratch = first.as_ptr();
-        let second = query.next_batch().unwrap();
-        assert_eq!(second, &[2, 3]);
-        assert_eq!(second.as_ptr(), scratch);
-        assert_eq!(query.next_batch().unwrap(), &[65_535]);
+    fn fragmented_u16_ids_fill_native_scratch_then_lend_the_remaining_run() {
+        let ids = [0, 1, 2, 3, 4, 5, 6, u16::MAX];
+        let mut query = index_batches(Indices::U16(&ids), [0..1, 2..8].into_iter()).as_chunks(2);
+        assert_eq!(query.next_batch(), Some(Indices::U16(&[0, 2])));
+        let Some(Indices::U16(batch)) = query.next_batch() else {
+            panic!("expected packed u16 IDs")
+        };
+        assert_eq!(batch, &ids[3..]);
+        assert_eq!(batch.as_ptr(), ids[3..].as_ptr());
         assert!(query.next_batch().is_none());
     }
 }

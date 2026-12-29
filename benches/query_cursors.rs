@@ -1,5 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use geo_index::{
+    indices::Indices,
     kdtree::{KDTreeBuilder, KDTreeIndex},
     rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex},
     QueryBatches,
@@ -9,9 +10,16 @@ use std::hint::black_box;
 fn collect(mut query: impl QueryBatches<Item = u32>) -> Vec<u32> {
     let mut out = Vec::new();
     while let Some(ids) = query.next_batch() {
-        out.extend_from_slice(ids);
+        ids.extend_vec(&mut out);
     }
     out
+}
+
+fn sum_ids(ids: Indices<'_>) -> u64 {
+    match ids {
+        Indices::U16(ids) => ids.iter().copied().map(u64::from).sum(),
+        Indices::U32(ids) => ids.iter().copied().map(u64::from).sum(),
+    }
 }
 
 fn queries(c: &mut Criterion) {
@@ -58,7 +66,7 @@ fn queries(c: &mut Criterion) {
                 for &[x, y, r, t] in &queries {
                     let mut query = tree.search_batches(x, y, r, t).as_chunks(size);
                     while let Some(ids) = query.next_batch() {
-                        sum += ids.iter().copied().map(u64::from).sum::<u64>();
+                        sum += sum_ids(ids);
                     }
                 }
                 sum
@@ -93,16 +101,44 @@ fn queries(c: &mut Criterion) {
     }
     group.finish();
 
-    // A smaller packed tree stores 16-bit IDs, so even a contained root
-    // exercises widening into the cursor's scratch buffer.
+    // The whole grid yields one packed run. A horizontal strip intersects many leaves.
     let mut builder = RTreeBuilder::new(8192);
-    for x in 0..8192 {
-        builder.add(x, 0, x, 0);
+    for y in 0..64 {
+        for x in 0..128 {
+            builder.add(x, y, x, y);
+        }
     }
     let small_tree = builder.finish::<HilbertSort>();
-    c.bench_function("packed_u16/whole_tree_36", |b| {
-        b.iter(|| collect(small_tree.search_batches(0, 0, 8191, 0).as_chunks(36)))
-    });
+    let mut group = c.benchmark_group("packed_u16");
+    for (name, lo, hi, minimum) in [
+        ("whole", 0, 63, 36),
+        ("whole_one_batch", 0, 63, 8192),
+        ("strip", 31, 32, 36),
+    ] {
+        let query = || small_tree.search_batches(0, lo, 127, hi).as_chunks(minimum);
+        let expected = small_tree.search(0, lo, 127, hi);
+        assert_eq!(collect(query()), expected);
+        group.bench_function(format!("{name}_first"), |b| {
+            b.iter(|| {
+                let mut q = query();
+                black_box(q.next_batch().unwrap());
+            })
+        });
+        group.bench_function(format!("{name}_sum"), |b| {
+            b.iter(|| {
+                let mut q = query();
+                let mut total = 0u64;
+                while let Some(ids) = q.next_batch() {
+                    total += sum_ids(ids);
+                }
+                total
+            })
+        });
+        group.bench_function(format!("{name}_collect_u32"), |b| {
+            b.iter(|| collect(query()))
+        });
+    }
+    group.finish();
 }
 criterion_group!(benches, queries);
 criterion_main!(benches);

@@ -110,10 +110,7 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
         max_x: N,
         max_y: N,
     ) -> impl QueryBatches<Item = u32> {
-        let indices = self.indices();
-        crate::batches::index_batches(
-            range_runs(self, min_x, min_y, max_x, max_y).map(move |run| indices.slice(run)),
-        )
+        crate::batches::index_batches(self.indices(), range_runs(self, min_x, min_y, max_x, max_y))
     }
 
     /// Search the index for items within a given bounding box.
@@ -206,10 +203,7 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
 
     /// Returns matching insertion IDs in batches, in the same order as [`Self::within`].
     fn within_batches(&self, qx: N, qy: N, r: N) -> impl QueryBatches<Item = u32> {
-        let indices = self.indices();
-        crate::batches::index_batches(
-            within_runs(self, qx, qy, r).map(move |run| indices.slice(run)),
-        )
+        crate::batches::index_batches(self.indices(), within_runs(self, qx, qy, r))
     }
 
     /// Search the index for items within a given radius.

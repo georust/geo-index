@@ -11,9 +11,8 @@ python generate_data.py
 Run `cargo bench --bench query_cursors -- --sample-size 20 --warm-up-time 0.3 --measurement-time 1 --noplot`.
 The small-window workload queries 4,096 permuted locations on a grid of 65,536 boxes. It
 includes 1,024 misses and 46,214 total hits. The largest window matches 36 boxes.
-Collecting starts with an empty output vector for each query. For contiguous 32-bit
-IDs, the hybrid cursor can return a slice directly from the tree. It combines
-fragmented results in reusable cursor-owned storage and widens 16-bit IDs there.
+Collecting starts with an empty output vector for each query. The grid uses 32-bit IDs.
+The hybrid cursor borrows contiguous runs and combines fragmented results in reusable storage.
 
 | Workload at size 36 | Fixed batches, shared scratch | Hybrid batches, cursor-owned scratch |
 |---|---:|---:|
@@ -23,7 +22,7 @@ fragmented results in reusable cursor-owned storage and widens 16-bit IDs there.
 | Obtain the first whole-tree batch and drop the cursor | 41.66 ns (36 IDs) | 42.15 ns (65,536 IDs) |
 
 These are local Criterion point estimates on a Ryzen 9 5900X with rustc 1.98.0.
-The fixed-batch baseline is commit `bda04e5`. The whole-tree hybrid query serves
+The fixed-batch baseline is commit `bda04e5` and the hybrid measurements in this table are from `0c4a175`. The whole-tree hybrid query serves
 all IDs in one borrowed slice at minimums of 16, 36, and 64. On the small windows,
 collecting took 1.631 ms at 16 and 1.505 ms at 64. Both 36 and 64 deliver every
 nonempty small window in one batch on this fixture. Smaller minimums can return
@@ -34,3 +33,31 @@ During API selection on the same upstream base, emitting individual IDs took
 runs took 1.284 ms and 1.684 ms, respectively, and delivered 14,598 runs. A whole-tree
 query can expose a single borrowed run, which took 4.07 µs to collect. Ranked results
 also carry computed distances, so their storage cannot be borrowed from the tree.
+
+## Packed 16-bit query results
+
+Run `cargo bench --bench query_cursors -- packed_u16 --sample-size 30 --warm-up-time 0.4 --measurement-time 1.2 --noplot`.
+The fixture is a 128 × 64 Hilbert-sorted R-tree of points. A whole-tree search
+returns 8,192 IDs. A two-row strip returns 256 IDs in the same order as eager search.
+The table compares the previous cursor at `0c4a175` with the native-width cursor
+using the same queries, consumers, and Criterion settings on the Ryzen 9 5900X.
+
+| Consumer, minimum 36 | Widen inside the cursor | Return native-width Indices |
+|---|---:|---:|
+| Obtain first whole-tree batch | 45.4 ns (36 IDs) | 46.3 ns (8,192 IDs) |
+| Sum whole-tree IDs into a u64 | 2.140 µs | 0.918 µs |
+| Collect whole tree into a Vec<u32> | 2.368 µs | 0.519 µs |
+| Sum strip IDs into a u64 | 2.270 µs | 1.981 µs |
+| Collect strip into a Vec<u32> | 2.367 µs | 2.108 µs |
+
+With a minimum of 8,192, both cursors deliver the whole tree in one batch.
+Obtaining that batch took 494 ns with widening and 46.3 ns with direct borrowing.
+Collecting into an owned Vec<u32> took 0.946 µs and 0.531 µs respectively.
+The native-width consumer calls `Indices::extend_vec`, which widens directly into
+the destination. Applications that only scan IDs can match on `Indices::U16`
+and `Indices::U32` once per batch.
+
+On the separate 32-bit fixture at a minimum of 36, collecting 4,096 small windows
+took 1.461 ms with native-width batches versus 1.520 ms previously. Collecting
+the whole tree took 4.21 µs versus 4.09 µs. Both versions already borrowed
+contiguous 32-bit runs directly.

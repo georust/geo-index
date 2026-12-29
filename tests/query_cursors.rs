@@ -47,7 +47,9 @@ fn check_batches(mut query: impl QueryBatches<Item = u32>, expected: Vec<u32>) {
         };
         assert!(batch.len() >= size || batch.len() == remaining.len());
         let (head, tail) = remaining.split_at(batch.len());
-        assert_eq!(batch, head);
+        for (i, &id) in head.iter().enumerate() {
+            assert_eq!(batch.get(i), id as usize);
+        }
         remaining = tail;
     }
     assert!(remaining.is_empty());
@@ -71,19 +73,40 @@ fn batch_search_clips_the_last_subtree_at_each_level() {
 
 #[test]
 fn whole_tree_batch_borrows_the_packed_ids() {
-    let n = 65_536;
-    let mut builder = RTreeBuilder::new(n);
-    for i in 0..n {
-        builder.add(i, i, i, i);
+    for n in [8192, 65_536] {
+        let mut builder = RTreeBuilder::new(n);
+        for i in 0..n {
+            builder.add(i, i, i, i);
+        }
+        let tree = builder.finish::<HilbertSort>();
+        let mut query = tree.search_batches(0, 0, n, n);
+        let batch = query.next_batch().unwrap();
+        assert_eq!(batch.len(), n as usize);
+        match (tree.indices(), batch) {
+            (Indices::U16(ids), Indices::U16(batch)) => assert_eq!(batch.as_ptr(), ids.as_ptr()),
+            (Indices::U32(ids), Indices::U32(batch)) => assert_eq!(batch.as_ptr(), ids.as_ptr()),
+            _ => panic!("batch width differs from the tree"),
+        }
+        assert!(query.next_batch().is_none());
     }
-    let tree = builder.finish::<HilbertSort>();
-    let Indices::U32(ids) = tree.indices() else {
-        panic!("expected 32-bit IDs")
+}
+
+#[test]
+fn kd_leaf_lends_its_packed_u16_ids() {
+    let mut builder = KDTreeBuilder::new_with_node_size(128, 128);
+    for x in 0..128 {
+        builder.add(x, 0);
+    }
+    let tree = builder.finish();
+    let Indices::U16(ids) = tree.indices() else {
+        panic!("expected packed u16 IDs")
     };
-    let mut query = tree.search_batches(0, 0, n, n);
-    let batch = query.next_batch().unwrap();
-    assert_eq!(batch.len(), n as usize);
-    assert_eq!(batch.as_ptr(), ids.as_ptr());
+    let mut query = tree.range_batches(17, 0, 93, 0);
+    let Some(Indices::U16(batch)) = query.next_batch() else {
+        panic!("expected u16 batch")
+    };
+    assert_eq!(batch.len(), 77);
+    assert_eq!(batch.as_ptr(), ids[17..].as_ptr());
     assert!(query.next_batch().is_none());
 }
 

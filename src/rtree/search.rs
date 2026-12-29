@@ -86,7 +86,7 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
         })
     }
 
-    fn slices(self) -> impl Iterator<Item = Indices<'a>> + 'a {
+    fn runs(self) -> impl Iterator<Item = Range<usize>> + 'a {
         self.leaf_groups().flat_map(move |leaves| {
             let mut range = leaves.range;
             std::iter::from_fn(move || {
@@ -94,7 +94,7 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
                     return None;
                 }
                 if leaves.contained {
-                    return Some(self.indices.slice(std::mem::take(&mut range)));
+                    return Some(std::mem::take(&mut range));
                 }
                 let offset = self.boxes[range.clone()]
                     .iter()
@@ -106,13 +106,13 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
                     .count();
                 let end = start + 1 + len;
                 range.start = (end + 1).min(range.end);
-                Some(self.indices.slice(start..end))
+                Some(start..end)
             })
         })
     }
 
     pub(super) fn batches(self) -> impl crate::QueryBatches<Item = u32> + 'a {
-        crate::batches::index_batches(self.slices())
+        crate::batches::index_batches(self.indices, self.runs())
     }
 
     fn scan(&self, siblings: Range<usize>, level: usize, results: &mut Vec<u32>) {
