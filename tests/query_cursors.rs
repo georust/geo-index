@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use geo_index::indices::Indices;
 use geo_index::kdtree::{KDTreeBuilder, KDTreeIndex, KDTreeRef};
 use geo_index::rtree::{sort::HilbertSort, NeighborsOptions, RTreeBuilder, RTreeIndex, RTreeRef};
 use geo_index::QueryBatches;
@@ -38,18 +39,19 @@ fn resume_across_nodes_and_leaves() {
 }
 
 fn check_batches(mut query: impl QueryBatches<Item = u32>, expected: Vec<u32>) {
-    let mut buffer = [0; 36];
     let mut remaining = expected.as_slice();
     for size in [1, 2, 36, 7].into_iter().cycle() {
-        let Some(batch) = query.next_batch(&mut buffer[..size]) else {
+        query = query.as_chunks(size);
+        let Some(batch) = query.next_batch() else {
             break;
         };
-        let (head, tail) = remaining.split_at(size.min(remaining.len()));
+        assert!(batch.len() >= size || batch.len() == remaining.len());
+        let (head, tail) = remaining.split_at(batch.len());
         assert_eq!(batch, head);
         remaining = tail;
     }
     assert!(remaining.is_empty());
-    assert_eq!(query.next_batch(&mut buffer), None);
+    assert_eq!(query.next_batch(), None);
 }
 
 #[test]
@@ -68,6 +70,24 @@ fn batch_search_clips_the_last_subtree_at_each_level() {
 }
 
 #[test]
+fn whole_tree_batch_borrows_the_packed_ids() {
+    let n = 65_536;
+    let mut builder = RTreeBuilder::new(n);
+    for i in 0..n {
+        builder.add(i, i, i, i);
+    }
+    let tree = builder.finish::<HilbertSort>();
+    let Indices::U32(ids) = tree.indices() else {
+        panic!("expected 32-bit IDs")
+    };
+    let mut query = tree.search_batches(0, 0, n, n);
+    let batch = query.next_batch().unwrap();
+    assert_eq!(batch.len(), n as usize);
+    assert_eq!(batch.as_ptr(), ids.as_ptr());
+    assert!(query.next_batch().is_none());
+}
+
+#[test]
 fn dropping_neighbor_cursor_stops_callbacks() {
     let mut builder = RTreeBuilder::new_with_node_size(256, 4);
     for x in 0..256 {
@@ -75,7 +95,7 @@ fn dropping_neighbor_cursor_stops_callbacks() {
     }
     let tree = builder.finish::<HilbertSort>();
     let calls = Cell::new(0);
-    let mut cursor = tree.neighbors_with_callbacks_batches(
+    let cursor = tree.neighbors_with_callbacks_batches(
         NeighborsOptions::all(),
         |bbox| bbox[0],
         |_, bbox| {
@@ -83,8 +103,9 @@ fn dropping_neighbor_cursor_stops_callbacks() {
             Some(bbox[0])
         },
     );
+    let mut cursor = cursor.as_chunks(1);
     assert_eq!(calls.get(), 0);
-    assert_eq!(cursor.next_batch(&mut [(0, 0)]), Some(&[(0, 0)][..]));
+    assert_eq!(cursor.next_batch(), Some(&[(0, 0)][..]));
     let seen = calls.get();
     assert!((1..256).contains(&seen));
     drop(cursor);
@@ -107,7 +128,7 @@ fn geometry_cursor_resumes_through_ties_at_distance_limit() {
         .collect();
     let tree = builder.finish::<HilbertSort>();
     let accessor = SliceGeometryAccessor::new(&geometries);
-    let mut cursor = tree.neighbors_geometry_batches(
+    let cursor = tree.neighbors_geometry_batches(
         &geometries[0],
         NeighborsOptions::k(2)
             .max_distance(1.)
@@ -115,10 +136,11 @@ fn geometry_cursor_resumes_through_ties_at_distance_limit() {
         &EuclideanDistance,
         &accessor,
     );
-    assert_eq!(cursor.next_batch(&mut [(0, 0.)]), Some(&[(0, 0.)][..]));
-    let mut buffer = [(0, 0.); 2];
-    let mut ties = cursor.next_batch(&mut buffer).unwrap().to_vec();
-    assert_eq!(cursor.next_batch(&mut buffer), None);
+    let mut cursor = cursor.as_chunks(1);
+    assert_eq!(cursor.next_batch(), Some(&[(0, 0.)][..]));
+    let mut cursor = cursor.as_chunks(2);
+    let mut ties = cursor.next_batch().unwrap().to_vec();
+    assert_eq!(cursor.next_batch(), None);
     ties.sort_by_key(|&(index, _)| index);
     assert_eq!(ties, [(1, 1.), (2, 1.)]);
 }
@@ -157,14 +179,7 @@ fn radius_batches_at_numeric_limits() {
 }
 
 #[test]
-#[should_panic(expected = "query buffer must be nonempty")]
-fn empty_buffer() {
-    let tree = RTreeBuilder::<i32>::new(0).finish::<HilbertSort>();
-    tree.search_batches(0, 0, 1, 1).next_batch(&mut []);
-}
-
-#[test]
-#[should_panic(expected = "chunk size must be positive")]
+#[should_panic(expected = "minimum batch size must be positive")]
 fn zero_chunk_size() {
     let tree = RTreeBuilder::<i32>::new(0).finish::<HilbertSort>();
     let _ = tree.search_batches(0, 0, 1, 1).as_chunks(0);
@@ -177,17 +192,18 @@ fn configured_chunks_resume_a_ranked_query() {
         builder.add(x, 0, x, 0);
     }
     let tree = builder.finish::<HilbertSort>();
-    let mut query = tree.neighbors_with_callbacks_batches(
+    let query = tree.neighbors_with_callbacks_batches(
         NeighborsOptions::all(),
         |bbox| bbox[0],
         |_, bbox| Some(bbox[0]),
     );
-    assert_eq!(query.next_batch(&mut [(0, 0)]), Some(&[(0, 0)][..]));
+    let mut query = query.as_chunks(1);
+    assert_eq!(query.next_batch(), Some(&[(0, 0)][..]));
     let mut chunks = query.as_chunks(2);
-    assert_eq!(chunks.next_chunk(), Some(&[(1, 1), (2, 2)][..]));
-    assert_eq!(chunks.next_chunk(), Some(&[(3, 3), (4, 4)][..]));
-    assert_eq!(chunks.next_chunk(), Some(&[(5, 5)][..]));
-    assert_eq!(chunks.next_chunk(), None);
+    assert_eq!(chunks.next_batch(), Some(&[(1, 1), (2, 2)][..]));
+    assert_eq!(chunks.next_batch(), Some(&[(3, 3), (4, 4)][..]));
+    assert_eq!(chunks.next_batch(), Some(&[(5, 5)][..]));
+    assert_eq!(chunks.next_batch(), None);
 }
 
 #[test]

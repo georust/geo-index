@@ -6,9 +6,9 @@ use geo_index::{
 };
 use std::hint::black_box;
 
-fn collect(mut query: impl QueryBatches<Item = u32>, buffer: &mut [u32]) -> Vec<u32> {
+fn collect(mut query: impl QueryBatches<Item = u32>) -> Vec<u32> {
     let mut out = Vec::new();
-    while let Some(ids) = query.next_batch(buffer) {
+    while let Some(ids) = query.next_batch() {
         out.extend_from_slice(ids);
     }
     out
@@ -45,11 +45,10 @@ fn queries(c: &mut Criterion) {
         })
     });
     for size in [1, 16, 32, 36, 64] {
-        let mut buffer = vec![0; size];
         group.bench_function(format!("collect_{size}"), |b| {
             b.iter(|| {
                 for &[x, y, r, t] in &queries {
-                    black_box(collect(tree.search_batches(x, y, r, t), &mut buffer));
+                    black_box(collect(tree.search_batches(x, y, r, t).as_chunks(size)));
                 }
             })
         });
@@ -57,8 +56,8 @@ fn queries(c: &mut Criterion) {
             b.iter(|| {
                 let mut sum = 0_u64;
                 for &[x, y, r, t] in &queries {
-                    let mut query = tree.search_batches(x, y, r, t);
-                    while let Some(ids) = query.next_batch(&mut buffer) {
+                    let mut query = tree.search_batches(x, y, r, t).as_chunks(size);
+                    while let Some(ids) = query.next_batch() {
                         sum += ids.iter().copied().map(u64::from).sum::<u64>();
                     }
                 }
@@ -76,23 +75,34 @@ fn queries(c: &mut Criterion) {
     let kd = kd.finish();
     let mut group = c.benchmark_group("whole_grid");
     for size in [1, 16, 36, 64] {
-        let mut buffer = vec![0; size];
         group.bench_function(format!("box_collect_{size}"), |b| {
-            b.iter(|| collect(tree.search_batches(0., 0., 256., 256.), &mut buffer))
+            b.iter(|| collect(tree.search_batches(0., 0., 256., 256.).as_chunks(size)))
         });
         group.bench_function(format!("box_first_{size}"), |b| {
             b.iter(|| {
-                let mut query = tree.search_batches(0., 0., 256., 256.);
-                black_box(query.next_batch(&mut buffer).unwrap());
+                let mut query = tree.search_batches(0., 0., 256., 256.).as_chunks(size);
+                black_box(query.next_batch().unwrap());
             })
         });
         group.bench_function(format!("range_collect_{size}"), |b| {
-            b.iter(|| collect(kd.range_batches(0., 0., 256., 256.), &mut buffer))
+            b.iter(|| collect(kd.range_batches(0., 0., 256., 256.).as_chunks(size)))
         });
         group.bench_function(format!("radius_collect_{size}"), |b| {
-            b.iter(|| collect(kd.within_batches(128., 128., 256.), &mut buffer))
+            b.iter(|| collect(kd.within_batches(128., 128., 256.).as_chunks(size)))
         });
     }
+    group.finish();
+
+    // A smaller packed tree stores 16-bit IDs, so even a contained root
+    // exercises widening into the cursor's scratch buffer.
+    let mut builder = RTreeBuilder::new(8192);
+    for x in 0..8192 {
+        builder.add(x, 0, x, 0);
+    }
+    let small_tree = builder.finish::<HilbertSort>();
+    c.bench_function("packed_u16/whole_tree_36", |b| {
+        b.iter(|| collect(small_tree.search_batches(0, 0, 8191, 0).as_chunks(36)))
+    });
 }
 criterion_group!(benches, queries);
 criterion_main!(benches);

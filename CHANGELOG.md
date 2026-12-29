@@ -6,7 +6,7 @@
 
 ### Added
 
-- Add batch cursors for R-tree box and nearest-neighbor queries and KD-tree range and radius queries. Callers can set the batch size with `as_chunks(size)`, supply their own buffer with `next_batch`, and stop between batches.
+- Add batch cursors for R-tree box and nearest-neighbor queries and KD-tree range and radius queries. `next_batch()` borrows contiguous 32-bit IDs directly from the tree where possible and otherwise uses cursor-owned storage. `as_chunks(minimum)` configures the minimum batch size (default 36).
 
 ### Fixed
 

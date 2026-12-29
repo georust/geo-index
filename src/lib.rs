@@ -8,7 +8,7 @@ pub mod kdtree;
 pub mod rtree;
 mod r#type;
 
-pub use batches::{QueryBatches, QueryChunks};
+pub use batches::QueryBatches;
 pub use error::GeoIndexError;
 pub use r#type::{CoordType, IndexableNum};
 
