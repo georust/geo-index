@@ -58,8 +58,7 @@ fn check_batches(mut query: impl QueryBatches<Item = u32>, expected: Vec<u32>) {
 
 #[test]
 fn batch_search_clips_the_last_subtree_at_each_level() {
-    // Fanout three leaves an incomplete right edge and enough levels to spill
-    // the inline stack. These windows mix contained and partial subtrees.
+    // These windows mix covered and partial subtrees on an incomplete right edge.
     let n = 20_003;
     let mut builder = RTreeBuilder::new_with_node_size(n, 3);
     for i in 0..n {
@@ -69,6 +68,23 @@ fn batch_search_clips_the_last_subtree_at_each_level() {
     for lo in [1, n / 3, n - 243, n - 2, n] {
         check_batches(tree.search_batches(lo, 0, n, 1), tree.search(lo, 0, n, 1));
     }
+}
+
+#[test]
+fn box_cursor_resumes_across_leaf_mask_boundaries() {
+    // One partially covered parent in insertion order. Exercise a full mask,
+    // its high bit alone, an empty mask, and a one-leaf tail.
+    let mut builder = RTreeBuilder::new_with_node_size(193, 256);
+    let mut expected = Vec::new();
+    for i in 0..193 {
+        let hit = i < 64 || i == 127 || i == 192;
+        builder.add(0, u32::from(hit), 0, u32::from(hit));
+        if hit {
+            expected.push(i);
+        }
+    }
+    let tree = builder.finish::<HilbertSort>();
+    check_batches(tree.search_batches(0, 1, 0, 1), expected);
 }
 
 #[test]

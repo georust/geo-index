@@ -98,3 +98,46 @@ and partial subtrees. The whole-grid box query still copies one contiguous run
 directly into the result. The nearest-neighbor benchmarks use squared Euclidean
 distance and return 8 or 65,536 results. Percentages compare Criterion point
 estimates. Negative values mean less elapsed time.
+
+## Profiling the shared R-tree box cursor
+
+These are median Criterion point estimates from three release runs on the Ryzen 9
+5900X with rustc 1.98.0. Runs were pinned to the same CPU and rotated the order
+of the three revisions. The Vec timings include allocation and copying.
+
+| Public box search | Eager Vec (4011816) | Original shared cursor (85ed675) | Tuned shared cursor |
+|---|---:|---:|---:|
+| Quarter grid (16,384 hits) | 5.286 µs | 9.211 µs | 6.541 µs |
+| 4,096 small windows | 1.136 ms | 1.513 ms | 1.071 ms |
+| Whole grid | 4.017 µs | 4.200 µs | 4.035 µs |
+| 16 hits | 122.5 ns | 103.0 ns | 95.2 ns |
+| 16-bit strip | 1.061 µs | 1.417 µs | 1.216 µs |
+| Whole 16-bit grid | 493.4 ns | 499.6 ns | 498.3 ns |
+
+The quarter grid recovered 68% of the elapsed-time gap to the eager Vec search.
+With the default minimum of 36, the 16,384 IDs arrived in 67 batches, down from
+145. The number of IDs copied through scratch fell from 3,983 to 1,595. A
+whole-tree query still borrows one packed slice. On the quarter grid, taking
+only the first batch took 208.6 ns before tuning and 196.6 ns after.
+Counting all the IDs by batch length took 6.95 µs and 4.83 µs, respectively.
+
+Callgrind counted 108,073 instructions per eager quarter-grid search, 173,821
+with the original cursor and 147,901 after tuning. Collection was enabled only
+around 100 release-mode calls to `black_box(tree.search(61., 61., 188., 188.))`
+on the prebuilt grid. Before tuning, the run iterator accounted for 53% of
+instructions and batch assembly for another 18%, excluding their callees.
+The cursor now groups neighboring covered subtrees into a single borrowed run,
+descends once for adjacent partial subtrees, and tests up to 64 boundary leaves
+at a time. It keeps one sibling range per possible ancestor (32 ranges).
+Both the streaming and Vec interfaces use this traversal.
+
+Run the same harness on each checkout. For the eager comparison copy
+`benches/query_cursors.rs` from `85ed675` into the `4011816` benchmark checkout.
+For the streaming comparison use the tuned revision's `benches/box_search.rs`
+on both cursor revisions.
+
+```sh
+export RAYON_NUM_THREADS=1
+taskset -c 4 cargo bench --locked --bench query_cursors -- 'vec_queries/box_|small_windows/eager$|whole_grid/box_first_36' --warm-up-time 0.3 --measurement-time 1 --sample-size 30 --noplot
+taskset -c 4 cargo bench --locked --bench box_search -- 'quarter_grid_(first_batch|count)' --warm-up-time 0.3 --measurement-time 1 --sample-size 30 --noplot
+```

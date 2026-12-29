@@ -1,9 +1,11 @@
 //! Bounding-box queries on the packed R-tree.
 use std::ops::Range;
-use tinyvec::TinyVec;
 
 use super::RTreeIndex;
 use crate::{indices::Indices, IndexableNum};
+
+// Look ahead by at most one default-sized sibling group, including the first hit.
+const SIBLING_LOOKAHEAD: usize = super::DEFAULT_RTREE_NODE_SIZE as usize - 1;
 
 pub(super) struct BoxSearch<'a, N> {
     query: [N; 4],
@@ -36,39 +38,59 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
     }
 
     fn runs(self) -> impl Iterator<Item = Range<usize>> + 'a {
-        let mut siblings = TinyVec::<[Range<usize>; 8]>::new();
+        // Even a binary tree with u32::MAX items has at most 32 ancestors.
+        let mut siblings: [Range<usize>; u32::BITS as usize] = std::array::from_fn(|_| 0..0);
+        let mut depth: usize = 0;
         let count = self.boxes.len();
         let leaf_end = self.level_bounds[0] / 4;
+        let mut leaf_hits = LeafHits::default();
         let mut nodes = count.saturating_sub(1)..count;
         std::iter::from_fn(move || loop {
+            if let Some(run) = leaf_hits.next_run() {
+                return Some(run);
+            }
+            if nodes.start < leaf_end && !nodes.is_empty() {
+                // Test a block once and keep its remaining runs across batches.
+                let start = nodes.start;
+                nodes.start += nodes.len().min(u64::BITS as usize);
+                leaf_hits = LeafHits {
+                    start,
+                    mask: self.leaf_mask(&self.boxes[start..nodes.start]),
+                };
+                continue;
+            }
             let Some(offset) = self.boxes[nodes.clone()]
                 .iter()
                 .position(|b| self.intersects(b))
             else {
-                nodes = siblings.pop()?;
+                depth = depth.checked_sub(1)?;
+                nodes = siblings[depth].clone();
                 continue;
             };
             let i = nodes.start + offset;
             nodes.start = i + 1;
-            if i < leaf_end {
-                // Return consecutive hits in this leaf group. Resume past the first miss.
-                let len = self.boxes[nodes.clone()]
-                    .iter()
-                    .take_while(|b| self.intersects(b))
-                    .count();
-                let end = nodes.start + len;
-                nodes.start = (end + 1).min(nodes.end);
-                return Some(i..end);
-            }
             // One suspended sibling range per ancestor, including empty ranges.
-            let level = self.level_bounds.len() - 1 - siblings.len();
-            if self.contains(&self.boxes[i]) {
-                return Some(self.leaf_range(i, level));
+            let level = self.level_bounds.len() - 1 - depth;
+            let contained = self.contains(&self.boxes[i]);
+            // Consecutive parents have consecutive children. Borrow a covered
+            // group in one piece, or descend into a partially covered group once.
+            nodes.start += self.boxes[nodes.clone()]
+                .iter()
+                .take(SIBLING_LOOKAHEAD)
+                .take_while(|b| self.intersects(b) && self.contains(b) == contained)
+                .count();
+            if contained {
+                return Some(self.leaf_range(i..nodes.start, level));
             }
-            siblings.push(std::mem::replace(
-                &mut nodes,
-                self.children(i..i + 1, level - 1),
-            ));
+            let children = self.children(i..nodes.start, level - 1);
+            siblings[depth] = std::mem::replace(&mut nodes, children);
+            depth += 1;
+        })
+    }
+
+    fn leaf_mask(&self, boxes: &[[N; 4]]) -> u64 {
+        boxes.iter().enumerate().fold(0, |mask, (bit, b)| {
+            mask | u64::from(self.intersects(b)) << bit
         })
     }
 
@@ -78,21 +100,42 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
 
     // Children of consecutive parents are contiguous. The last parent at a
     // level may have fewer than node_size children.
+    #[inline]
     fn children(&self, parents: Range<usize>, child_level: usize) -> Range<usize> {
         let first = self.indices.get(parents.start) / 4;
         let last = self.indices.get(parents.end - 1) / 4;
         first..(last + self.node_size).min(self.level_bounds[child_level] / 4)
     }
 
-    fn leaf_range(&self, node: usize, level: usize) -> Range<usize> {
-        if node == self.boxes.len() - 1 {
+    fn leaf_range(&self, mut range: Range<usize>, level: usize) -> Range<usize> {
+        if range.start == self.boxes.len() - 1 {
             return 0..self.level_bounds[0] / 4;
         }
-        let mut range = node..node + 1;
         for child_level in (0..level).rev() {
             range = self.children(range, child_level);
         }
         range
+    }
+}
+
+#[derive(Default)]
+struct LeafHits {
+    start: usize,
+    mask: u64,
+}
+
+impl LeafHits {
+    fn next_run(&mut self) -> Option<Range<usize>> {
+        if self.mask == 0 {
+            return None;
+        }
+        let start = self.mask.trailing_zeros();
+        // Fill the gap below the first hit so trailing_ones finds the end
+        // of the run. Clearing those low bits leaves the later hits intact.
+        let filled = self.mask | (self.mask - 1);
+        let end = filled.trailing_ones();
+        self.mask = filled & filled.wrapping_add(1);
+        Some(self.start + start as usize..self.start + end as usize)
     }
 }
 
