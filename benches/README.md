@@ -62,9 +62,29 @@ took 1.461 ms with native-width batches versus 1.520 ms previously. Collecting
 the whole tree took 4.21 µs versus 4.09 µs. Both versions already borrowed
 contiguous 32-bit runs directly.
 
-## Vec-returning queries through the batch cursor
+## Eager and streaming queries with per-match work
 
-The following measurements call the public Vec-returning methods. They include
+The Vec-returning methods use eager traversal. The `*_batches` methods let
+callers process results incrementally in the same order. These benchmarks look
+up each insertion ID in a separate array of boxes and sum their squared
+diagonals. KD-tree points use the corresponding box as their payload.
+
+| Query and hit count | Eager Vec, then process IDs | Process batches directly |
+|---|---:|---:|
+| R-tree quarter-grid box, 16,384 | 20.04 µs | 19.61 µs |
+| KD-tree radius, 13 | 647 ns | 797 ns |
+| KD-tree whole-grid radius, 65,536 | 187.01 µs | 154.30 µs |
+
+Times include result allocation for the eager API. Each entry is the median of
+three Criterion estimates on a Ryzen 9 5900X with rustc 1.98.0.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 4 cargo bench --locked --bench query_cursors -- '^diagonal/' --warm-up-time 0.2 --measurement-time 0.6 --sample-size 25 --noplot
+```
+
+## Experiment collecting Vec-returning queries through the batch cursor
+
+At `85ed675`, the public Vec-returning methods collected batches internally. The following measurements compare that experiment with eager traversal. They include
 output allocation and collection. The baseline is `4011816`, immediately before
 these methods started consuming the default batch cursor. Both revisions used
 the same Criterion harness, release profile, Ryzen 9 5900X, and rustc 1.98.0.
@@ -129,7 +149,7 @@ instructions and batch assembly for another 18%, excluding their callees.
 The cursor now groups neighboring covered subtrees into a single borrowed run,
 descends once for adjacent partial subtrees, and tests up to 64 boundary leaves
 at a time. It keeps one sibling range per possible ancestor (32 ranges).
-Both the streaming and Vec interfaces use this traversal.
+At `f4b52d0` both interfaces used this traversal. The batch API retains it.
 
 Run the same harness on each checkout. For the eager comparison copy
 `benches/query_cursors.rs` from `85ed675` into the `4011816` benchmark checkout.

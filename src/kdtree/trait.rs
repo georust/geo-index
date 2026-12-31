@@ -3,7 +3,6 @@ use std::ops::Range;
 use geo_traits::{CoordTrait, RectTrait};
 use tinyvec::TinyVec;
 
-use crate::batches::collect_ids;
 use crate::indices::Indices;
 use crate::kdtree::{KDTree, KDTreeMetadata, KDTreeRef, Node};
 use crate::r#type::IndexableNum;
@@ -39,7 +38,68 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
     ///
     /// Returns indices of found items
     fn range(&self, min_x: N, min_y: N, max_x: N, max_y: N) -> Vec<u32> {
-        collect_ids(self.range_batches(min_x, min_y, max_x, max_y))
+        let indices = self.indices();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let coords = self.coords();
+        let node_size = self.node_size();
+
+        // Use TinyVec to avoid heap allocations
+        let mut stack: TinyVec<[usize; 33]> = TinyVec::new();
+        stack.push(0);
+        stack.push(indices.len() - 1);
+        stack.push(0);
+
+        let mut result: Vec<u32> = vec![];
+
+        // recursively search for items in range in the kd-sorted arrays
+        while !stack.is_empty() {
+            let axis = stack.pop().unwrap_or(0);
+            let right = stack.pop().unwrap_or(0);
+            let left = stack.pop().unwrap_or(0);
+
+            // if we reached "tree node", search linearly
+            if right - left <= node_size as usize {
+                for i in left..=right {
+                    let x = coords[2 * i];
+                    let y = coords[2 * i + 1];
+                    if x >= min_x && x <= max_x && y >= min_y && y <= max_y {
+                        result.push(indices.get(i).try_into().unwrap());
+                    }
+                }
+                continue;
+            }
+
+            // otherwise find the middle index
+            let m = (left + right) >> 1;
+
+            // include the middle item if it's in range
+            let x = coords[2 * m];
+            let y = coords[2 * m + 1];
+            if x >= min_x && x <= max_x && y >= min_y && y <= max_y {
+                result.push(indices.get(m).try_into().unwrap());
+            }
+
+            // queue search in halves that intersect the query
+            let lte = if axis == 0 { min_x <= x } else { min_y <= y };
+            if lte {
+                // Note: these are pushed in backwards order to what gets popped
+                stack.push(left);
+                stack.push(m - 1);
+                stack.push(1 - axis);
+            }
+
+            let gte = if axis == 0 { max_x >= x } else { max_y >= y };
+            if gte {
+                // Note: these are pushed in backwards order to what gets popped
+                stack.push(m + 1);
+                stack.push(right);
+                stack.push(1 - axis);
+            }
+        }
+
+        result
     }
 
     /// Returns matching insertion IDs in batches, in the same order as [`Self::range`].
@@ -83,7 +143,62 @@ pub trait KDTreeIndex<N: IndexableNum>: Sized {
     ///
     /// Returns indices of found items
     fn within(&self, qx: N, qy: N, r: N) -> Vec<u32> {
-        collect_ids(self.within_batches(qx, qy, r))
+        let indices = self.indices();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let coords = self.coords();
+        let node_size = self.node_size();
+
+        // Use TinyVec to avoid heap allocations
+        let mut stack: TinyVec<[usize; 33]> = TinyVec::new();
+        stack.push(0);
+        stack.push(indices.len() - 1);
+        stack.push(0);
+
+        let mut result: Vec<u32> = vec![];
+        let (in_radius, branches) = radius_predicates(qx, qy, r);
+        // recursively search for items within radius in the kd-sorted arrays
+        while !stack.is_empty() {
+            let axis = stack.pop().unwrap_or(0);
+            let right = stack.pop().unwrap_or(0);
+            let left = stack.pop().unwrap_or(0);
+
+            // if we reached "tree node", search linearly
+            if right - left <= node_size as usize {
+                for i in left..=right {
+                    if in_radius(coords[2 * i], coords[2 * i + 1]) {
+                        result.push(indices.get(i).try_into().unwrap());
+                    }
+                }
+                continue;
+            }
+
+            // otherwise find the middle index
+            let m = (left + right) >> 1;
+
+            // include the middle item if it's in range
+            let x = coords[2 * m];
+            let y = coords[2 * m + 1];
+            if in_radius(x, y) {
+                result.push(indices.get(m).try_into().unwrap());
+            }
+
+            // queue search in halves that intersect the query
+            let (left_child, right_child) = branches(axis, if axis == 0 { x } else { y });
+            if left_child {
+                stack.push(left);
+                stack.push(m - 1);
+                stack.push(1 - axis);
+            }
+
+            if right_child {
+                stack.push(m + 1);
+                stack.push(right);
+                stack.push(1 - axis);
+            }
+        }
+        result
     }
 
     /// Returns matching insertion IDs in batches, in the same order as [`Self::within`].
@@ -136,12 +251,12 @@ fn range_runs<N: IndexableNum>(
     )
 }
 
-fn within_runs<N: IndexableNum>(
-    tree: &impl KDTreeIndex<N>,
+#[allow(clippy::type_complexity)]
+fn radius_predicates<N: IndexableNum>(
     qx: N,
     qy: N,
     r: N,
-) -> impl Iterator<Item = Range<usize>> + '_ {
+) -> (impl Fn(N, N) -> bool, impl Fn(usize, N) -> (bool, bool)) {
     // All supported coordinates (including 32-bit integers) fit exactly in f64.
     // Widen before computing the split bounds so q +/- r cannot wrap.
     let [cx, cy, radius] = [qx, qy, r].map(|v| v.to_f64().unwrap());
@@ -173,7 +288,17 @@ fn within_runs<N: IndexableNum>(
         let split = split.to_f64().unwrap();
         (center - radius <= split, center + radius >= split)
     };
-    query_runs(tree, in_radius, branches)
+    (in_radius, branches)
+}
+
+fn within_runs<N: IndexableNum>(
+    tree: &impl KDTreeIndex<N>,
+    qx: N,
+    qy: N,
+    r: N,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    let (contains, branches) = radius_predicates(qx, qy, r);
+    query_runs(tree, contains, branches)
 }
 
 // Each pending subtree uses inclusive bounds. A partially scanned leaf resumes

@@ -7,6 +7,15 @@ use crate::{indices::Indices, IndexableNum};
 // Look ahead by at most one default-sized sibling group, including the first hit.
 const SIBLING_LOOKAHEAD: usize = super::DEFAULT_RTREE_NODE_SIZE as usize - 1;
 
+pub(super) fn search<N: IndexableNum>(tree: &impl RTreeIndex<N>, query: [N; 4]) -> Vec<u32> {
+    let search = BoxSearch::new(tree, query);
+    let mut results = Vec::new();
+    if let Some(root) = search.boxes.len().checked_sub(1) {
+        search.scan(root..root + 1, tree.num_levels() - 1, &mut results);
+    }
+    results
+}
+
 pub(super) struct BoxSearch<'a, N> {
     query: [N; 4],
     boxes: &'a [[N; 4]],
@@ -96,6 +105,36 @@ impl<'a, N: IndexableNum> BoxSearch<'a, N> {
 
     pub(super) fn batches(self) -> impl crate::QueryBatches<Item = u32> + 'a {
         crate::batches::index_batches(self.indices, self.runs())
+    }
+
+    fn scan(&self, siblings: Range<usize>, level: usize, results: &mut Vec<u32>) {
+        let start = siblings.start;
+        let boxes = &self.boxes[siblings];
+        if level == 0 {
+            for (offset, b) in boxes.iter().enumerate() {
+                if self.intersects(b) {
+                    results.push(self.indices.get(start + offset) as u32);
+                }
+            }
+            return;
+        }
+
+        for (offset, b) in boxes.iter().enumerate() {
+            if self.intersects(b) {
+                let node = start + offset;
+                if self.contains(b) {
+                    let leaves = self.leaf_range(node..node + 1, level);
+                    match self.indices {
+                        Indices::U16(ids) => {
+                            results.extend(ids[leaves].iter().copied().map(u32::from))
+                        }
+                        Indices::U32(ids) => results.extend_from_slice(&ids[leaves]),
+                    }
+                } else {
+                    self.scan(self.children(node..node + 1, level - 1), level - 1, results);
+                }
+            }
+        }
     }
 
     // Children of consecutive parents are contiguous. The last parent at a

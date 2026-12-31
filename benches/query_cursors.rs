@@ -24,11 +24,54 @@ fn sum_ids(ids: Indices<'_>) -> u64 {
     }
 }
 
+// Payloads are keyed by insertion ID, including for the KD-tree of box corners.
+fn diagonal_sum<I: Copy + Into<u32>>(bounds: &[[f64; 4]], ids: &[I]) -> f64 {
+    ids.iter()
+        .map(|&id| {
+            let [x0, y0, x1, y1] = bounds[id.into() as usize];
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            dx * dx + dy * dy
+        })
+        .sum()
+}
+
+fn benchmark_diagonals<Q: QueryBatches<Item = u32>>(
+    c: &mut Criterion,
+    name: &str,
+    bounds: &[[f64; 4]],
+    hits: usize,
+    eager: impl Fn() -> Vec<u32>,
+    stream: impl Fn() -> Q,
+) {
+    let eager_sum = || diagonal_sum(bounds, &eager());
+    let stream_sum = || {
+        let mut query = stream();
+        let mut sum = 0.;
+        while let Some(batch) = query.next_batch() {
+            sum += match batch {
+                Indices::U16(ids) => diagonal_sum(bounds, ids),
+                Indices::U32(ids) => diagonal_sum(bounds, ids),
+            };
+        }
+        sum
+    };
+    let expected = hits as f64 * (0.25 * 0.25 + 0.25 * 0.25);
+    assert_eq!(eager_sum(), expected);
+    assert_eq!(stream_sum(), expected);
+    let mut group = c.benchmark_group(format!("diagonal/{name}"));
+    group.bench_function("eager", |b| b.iter(eager_sum));
+    group.bench_function("stream", |b| b.iter(stream_sum));
+    group.finish();
+}
+
 fn queries(c: &mut Criterion) {
     let mut builder = RTreeBuilder::new(65536);
+    let mut bounds = Vec::with_capacity(65536);
     for y in 0..256 {
         for x in 0..256 {
             let (x, y) = (f64::from(x), f64::from(y));
+            bounds.push([x, y, x + 0.25, y + 0.25]);
             builder.add(x, y, x + 0.25, y + 0.25);
         }
     }
@@ -106,6 +149,25 @@ fn queries(c: &mut Criterion) {
         }
     }
     let kd = kd.finish();
+    let bounds = black_box(bounds.as_slice());
+    benchmark_diagonals(
+        c,
+        "box_quarter",
+        bounds,
+        16384,
+        || tree.search(61., 61., 188., 188.),
+        || tree.search_batches(61., 61., 188., 188.),
+    );
+    for (name, radius, hits) in [("radius_small", 2., 13), ("radius_whole", 256., 65536)] {
+        benchmark_diagonals(
+            c,
+            name,
+            bounds,
+            hits,
+            || kd.within(128., 128., radius),
+            || kd.within_batches(128., 128., radius),
+        );
+    }
     // Measure the public Vec-returning methods, including result allocation.
     let mut group = c.benchmark_group("vec_queries");
     for (name, lo, hi) in [
