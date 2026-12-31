@@ -1,5 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use geo_index::rtree::{sort::HilbertSort, RTreeBuilder, RTreeIndex};
+use geo_index::QueryBatches;
 use std::hint::black_box;
 
 fn box_search(c: &mut Criterion) {
@@ -38,6 +39,22 @@ fn box_search(c: &mut Criterion) {
     for (name, lo, hi) in [("quarter_grid", 61., 188.), ("whole_grid", 0., 256.)] {
         group.bench_function(name, |b| b.iter(|| black_box(&tree).search(lo, lo, hi, hi)));
     }
+    group.bench_function("quarter_grid_first_batch", |b| {
+        b.iter(|| {
+            let mut cursor = black_box(&tree).search_batches(61., 61., 188., 188.);
+            black_box(cursor.next_batch().unwrap());
+        })
+    });
+    group.bench_function("quarter_grid_count", |b| {
+        b.iter(|| {
+            let mut cursor = black_box(&tree).search_batches(61., 61., 188., 188.);
+            let mut count = 0;
+            while let Some(batch) = cursor.next_batch() {
+                count += black_box(batch).len();
+            }
+            count
+        })
+    });
     group.finish();
 }
 

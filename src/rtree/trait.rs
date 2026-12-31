@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::vec;
 
 #[cfg(feature = "use-geo_0_31")]
 use geo_0_31::Geometry;
@@ -12,10 +11,11 @@ use crate::r#type::IndexableNum;
 #[cfg(feature = "use-geo_0_31")]
 use crate::rtree::distance::DistanceMetric;
 use crate::rtree::index::{RTree, RTreeRef};
+use crate::rtree::search::BoxSearch;
 use crate::rtree::traversal::{IntersectionIterator, Node};
 use crate::rtree::util::upper_bound;
 use crate::rtree::RTreeMetadata;
-use crate::GeoIndexError;
+use crate::{GeoIndexError, QueryBatches};
 
 /// A simple distance metric trait that doesn't depend on geo.
 ///
@@ -168,11 +168,33 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         super::search::search(self, [min_x, min_y, max_x, max_y])
     }
 
+    /// Returns matching insertion IDs in batches, in the same order as [`Self::search`].
+    /// See [`QueryBatches`] for an example.
+    fn search_batches(
+        &self,
+        min_x: N,
+        min_y: N,
+        max_x: N,
+        max_y: N,
+    ) -> impl QueryBatches<Item = u32> {
+        BoxSearch::new(self, [min_x, min_y, max_x, max_y]).batches()
+    }
+
     /// Search an RTree given the provided bounding box.
     ///
     /// Returns the original insertion indices in packed leaf order.
     fn search_rect(&self, rect: &impl RectTrait<T = N>) -> Vec<u32> {
         self.search(
+            rect.min().x(),
+            rect.min().y(),
+            rect.max().x(),
+            rect.max().y(),
+        )
+    }
+
+    /// Returns batches in the same order as [`Self::search_rect`]. Drop the cursor to stop traversal.
+    fn search_rect_batches(&self, rect: &impl RectTrait<T = N>) -> impl QueryBatches<Item = u32> {
+        self.search_batches(
             rect.min().x(),
             rect.min().y(),
             rect.max().x(),
@@ -211,25 +233,30 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
             max_distance,
             include_tie_breakers: false,
         };
-        // Use simple squared distance for backward compatibility
-        struct SimpleSquaredDistance;
-        impl<N: IndexableNum> SimpleDistanceMetric<N> for SimpleSquaredDistance {
-            fn distance(&self, x1: N, y1: N, x2: N, y2: N) -> N {
-                let dx = x2 - x1;
-                let dy = y2 - y1;
-                dx * dx + dy * dy
-            }
-            fn distance_to_bbox(&self, x: N, y: N, min_x: N, min_y: N, max_x: N, max_y: N) -> N {
-                let dx = axis_dist(x, min_x, max_x);
-                let dy = axis_dist(y, min_y, max_y);
-                dx * dx + dy * dy
-            }
-        }
         let simple_distance = SimpleSquaredDistance;
         self.neighbors_with_simple_distance(x, y, options, &simple_distance)
             .into_iter()
             .map(|(idx, _dist)| idx)
             .collect()
+    }
+
+    /// Returns batches in the same order as [`Self::neighbors`]. Drop the cursor to stop traversal.
+    fn neighbors_batches(
+        &self,
+        x: N,
+        y: N,
+        max_results: Option<usize>,
+        max_distance: Option<N>,
+    ) -> impl QueryBatches<Item = u32> {
+        let options = NeighborsOptions {
+            k: max_results,
+            max_distance,
+            include_tie_breakers: false,
+        };
+        let (bounds, item) = point_callbacks(x, y, &SimpleSquaredDistance);
+        crate::batches::item_batches(
+            ranked_neighbors(self, options, bounds, item).map(|(id, _)| id),
+        )
     }
 
     /// Search items in order of distance from the given point using a simple distance metric.
@@ -251,6 +278,7 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         options: NeighborsOptions<N>,
         distance_metric: &M,
     ) -> Vec<(u32, N)> {
+        let (bounds, item) = point_callbacks(x, y, distance_metric);
         self.neighbors_with_callbacks(
             NeighborsOptions {
                 max_distance: Some(
@@ -260,12 +288,31 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
                 ),
                 ..options
             },
-            |[min_x, min_y, max_x, max_y]| {
-                distance_metric.distance_to_bbox(x, y, min_x, min_y, max_x, max_y)
+            bounds,
+            item,
+        )
+    }
+
+    /// Returns batches in the same order as [`Self::neighbors_with_simple_distance`]. Drop the cursor to stop traversal.
+    fn neighbors_with_simple_distance_batches<'a, M: SimpleDistanceMetric<N> + ?Sized>(
+        &'a self,
+        x: N,
+        y: N,
+        options: NeighborsOptions<N>,
+        distance_metric: &'a M,
+    ) -> impl QueryBatches<Item = (u32, N)> + 'a {
+        let (bounds, item) = point_callbacks(x, y, distance_metric);
+        self.neighbors_with_callbacks_batches(
+            NeighborsOptions {
+                max_distance: Some(
+                    options
+                        .max_distance
+                        .unwrap_or(distance_metric.max_distance()),
+                ),
+                ..options
             },
-            |_, [min_x, min_y, max_x, max_y]| {
-                Some(distance_metric.distance_to_bbox(x, y, min_x, min_y, max_x, max_y))
-            },
+            bounds,
+            item,
         )
     }
 
@@ -323,111 +370,35 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
     fn neighbors_with_callbacks<D, B, I>(
         &self,
         options: NeighborsOptions<D>,
-        mut bbox_distance: B,
-        mut item_distance: I,
+        bbox_distance: B,
+        item_distance: I,
     ) -> Vec<(u32, D)>
     where
         D: IndexableNum,
         B: FnMut([N; 4]) -> D,
         I: FnMut(u32, [N; 4]) -> Option<D>,
     {
-        let NeighborsOptions {
-            k,
-            max_distance,
-            include_tie_breakers,
-        } = options;
-        if k == Some(0) {
-            return vec![];
-        }
-        let boxes = self.boxes();
-        if boxes.is_empty() {
-            return vec![];
-        }
+        ranked_neighbors(self, options, bbox_distance, item_distance).collect()
+    }
 
-        let indices = self.indices();
-        let max_distance = max_distance.unwrap_or(D::max_value());
-
-        let mut outer_node_index = boxes.len().checked_sub(4);
-        let mut queue = BinaryHeap::new();
-        let mut results: Vec<(u32, D)> = vec![];
-        let mut kth_distance: Option<D> = None;
-
-        'outer: while let Some(node_index) = outer_node_index {
-            // find the end index of the node
-            let end = (node_index + self.node_size() as usize * 4)
-                .min(upper_bound(node_index, self.level_bounds()));
-
-            // add child nodes to the queue
-            for pos in (node_index..end).step_by(4) {
-                let index = indices.get(pos >> 2);
-
-                let bbox = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
-                let dist = if node_index >= self.num_items() as usize * 4 {
-                    bbox_distance(bbox)
-                } else {
-                    let Some(dist) = item_distance(index as u32, bbox) else {
-                        continue;
-                    };
-                    dist
-                };
-
-                if dist > max_distance {
-                    continue;
-                }
-
-                if node_index >= self.num_items() as usize * 4 {
-                    // node (use even id)
-                    queue.push(Reverse(NeighborNode {
-                        id: index << 1,
-                        dist,
-                    }));
-                } else {
-                    // leaf item (use odd id)
-                    queue.push(Reverse(NeighborNode {
-                        id: (index << 1) + 1,
-                        dist,
-                    }));
-                }
-            }
-
-            // pop items from the queue
-            while !queue.is_empty() && queue.peek().is_some_and(|val| (val.0.id & 1) != 0) {
-                let dist = queue.peek().unwrap().0.dist;
-                if dist > max_distance {
-                    break 'outer;
-                }
-
-                // If we've reached k items and not including tie breakers, we should stop
-                if !include_tie_breakers && k.is_some_and(|k_val| results.len() == k_val) {
-                    break 'outer;
-                }
-
-                // If including tie breakers and we're about to add the k-th item, record its distance
-                if include_tie_breakers
-                    && kth_distance.is_none()
-                    && k.is_some_and(|k_val| results.len() + 1 == k_val)
-                {
-                    kth_distance = Some(dist);
-                }
-
-                // If we have recorded k-th distance and current distance exceeds it, stop
-                if include_tie_breakers && kth_distance.is_some_and(|kth| dist > kth) {
-                    break 'outer;
-                }
-
-                let item = queue.pop().unwrap();
-                let item_index: u32 = (item.0.id >> 1).try_into().unwrap();
-                results.push((item_index, item.0.dist));
-            }
-
-            if let Some(item) = queue.pop() {
-                outer_node_index = Some(item.0.id >> 1);
-            } else {
-                outer_node_index = None;
-            }
-        }
-
-        results
+    /// Returns batches in the same order as [`Self::neighbors_with_callbacks`]. Drop the cursor to stop traversal.
+    fn neighbors_with_callbacks_batches<'a, D, B, I>(
+        &'a self,
+        options: NeighborsOptions<D>,
+        bbox_distance: B,
+        item_distance: I,
+    ) -> impl QueryBatches<Item = (u32, D)>
+    where
+        D: IndexableNum,
+        B: FnMut([N; 4]) -> D + 'a,
+        I: FnMut(u32, [N; 4]) -> Option<D> + 'a,
+    {
+        crate::batches::item_batches(ranked_neighbors(
+            self,
+            options,
+            bbox_distance,
+            item_distance,
+        ))
     }
 
     /// Search items in order of distance from the given point using a custom distance metric.
@@ -479,6 +450,18 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         self.neighbors_with_simple_distance(x, y, options, distance_metric)
     }
 
+    /// Returns batches in the same order as [`Self::neighbors_with_distance`]. Drop the cursor to stop traversal.
+    #[cfg(feature = "use-geo_0_31")]
+    fn neighbors_with_distance_batches<'a, M: DistanceMetric<N> + ?Sized>(
+        &'a self,
+        x: N,
+        y: N,
+        options: NeighborsOptions<N>,
+        distance_metric: &'a M,
+    ) -> impl QueryBatches<Item = (u32, N)> + 'a {
+        self.neighbors_with_simple_distance_batches(x, y, options, distance_metric)
+    }
+
     /// Search items in order of distance from the given coordinate.
     fn neighbors_coord(
         &self,
@@ -487,6 +470,16 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         max_distance: Option<N>,
     ) -> Vec<u32> {
         self.neighbors(coord.x(), coord.y(), max_results, max_distance)
+    }
+
+    /// Returns batches in the same order as [`Self::neighbors_coord`]. Drop the cursor to stop traversal.
+    fn neighbors_coord_batches(
+        &self,
+        coord: &impl CoordTrait<T = N>,
+        max_results: Option<usize>,
+        max_distance: Option<N>,
+    ) -> impl QueryBatches<Item = u32> {
+        self.neighbors_batches(coord.x(), coord.y(), max_results, max_distance)
     }
 
     /// Search items in order of distance from the given coordinate using a custom distance metric.
@@ -506,6 +499,17 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         distance_metric: &M,
     ) -> Vec<(u32, N)> {
         self.neighbors_with_distance(coord.x(), coord.y(), options, distance_metric)
+    }
+
+    /// Returns batches in the same order as [`Self::neighbors_coord_with_distance`]. Drop the cursor to stop traversal.
+    #[cfg(feature = "use-geo_0_31")]
+    fn neighbors_coord_with_distance_batches<'a, M: DistanceMetric<N> + ?Sized>(
+        &'a self,
+        coord: &impl CoordTrait<T = N>,
+        options: NeighborsOptions<N>,
+        distance_metric: &'a M,
+    ) -> impl QueryBatches<Item = (u32, N)> + 'a {
+        self.neighbors_with_distance_batches(coord.x(), coord.y(), options, distance_metric)
     }
 
     /// Search items in order of distance from a query geometry using a distance metric and geometry accessor.
@@ -564,6 +568,7 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
         distance_metric: &M,
         accessor: &A,
     ) -> Vec<(u32, N)> {
+        let (bounds, item) = geometry_callbacks(query_geometry, distance_metric, accessor);
         self.neighbors_with_callbacks(
             NeighborsOptions {
                 max_distance: Some(
@@ -573,23 +578,36 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
                 ),
                 ..options
             },
-            |[min_x, min_y, max_x, max_y]| {
-                distance_metric.distance_geometry_to_bbox(
-                    query_geometry,
-                    min_x,
-                    min_y,
-                    max_x,
-                    max_y,
-                )
+            bounds,
+            item,
+        )
+    }
+
+    /// Returns batches in the same order as [`Self::neighbors_geometry`]. Drop the cursor to stop traversal.
+    #[cfg(feature = "use-geo_0_31")]
+    fn neighbors_geometry_batches<
+        'a,
+        M: DistanceMetric<N> + ?Sized,
+        A: GeometryAccessor + ?Sized,
+    >(
+        &'a self,
+        query_geometry: &'a Geometry<f64>,
+        options: NeighborsOptions<N>,
+        distance_metric: &'a M,
+        accessor: &'a A,
+    ) -> impl QueryBatches<Item = (u32, N)> + 'a {
+        let (bounds, item) = geometry_callbacks(query_geometry, distance_metric, accessor);
+        self.neighbors_with_callbacks_batches(
+            NeighborsOptions {
+                max_distance: Some(
+                    options
+                        .max_distance
+                        .unwrap_or(distance_metric.max_distance()),
+                ),
+                ..options
             },
-            |index, _bbox| {
-                Some(match accessor.get_geometry(index as usize) {
-                    Some(item_geom) => {
-                        distance_metric.distance_to_geometry(query_geometry, item_geom)
-                    }
-                    None => distance_metric.max_distance(),
-                })
-            },
+            bounds,
+            item,
         )
     }
 
@@ -608,6 +626,134 @@ pub trait RTreeIndex<N: IndexableNum>: Sized {
     fn root(&self) -> Node<'_, N, Self> {
         Node::from_root(self)
     }
+}
+
+fn ranked_neighbors<'a, N: IndexableNum, D, B, I>(
+    tree: &'a impl RTreeIndex<N>,
+    options: NeighborsOptions<D>,
+    mut bbox_distance: B,
+    mut item_distance: I,
+) -> impl Iterator<Item = (u32, D)> + 'a
+where
+    D: IndexableNum,
+    B: FnMut([N; 4]) -> D + 'a,
+    I: FnMut(u32, [N; 4]) -> Option<D> + 'a,
+{
+    let boxes = tree.boxes();
+    let indices = tree.indices();
+    let mut pending_node = boxes.len().checked_sub(4);
+    let mut queue = BinaryHeap::new();
+    let mut remaining = options.k;
+    let mut cutoff = options.max_distance.unwrap_or(D::max_value());
+    let leaf_end = tree.num_items() as usize * 4;
+    std::iter::from_fn(move || loop {
+        if remaining == Some(0) {
+            return None;
+        }
+        if let Some(node) = pending_node.take() {
+            let end =
+                (node + tree.node_size() as usize * 4).min(upper_bound(node, tree.level_bounds()));
+            for pos in (node..end).step_by(4) {
+                let index = indices.get(pos / 4);
+                let bbox = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
+                let leaf = node < leaf_end;
+                let dist = if leaf {
+                    let Some(dist) = item_distance(index as u32, bbox) else {
+                        continue;
+                    };
+                    dist
+                } else {
+                    bbox_distance(bbox)
+                };
+                if dist <= cutoff {
+                    queue.push(Reverse(NeighborNode {
+                        id: index << 1 | usize::from(leaf),
+                        dist,
+                    }));
+                }
+            }
+        }
+        let Reverse(NeighborNode { id, dist }) = queue.pop()?;
+        if dist > cutoff {
+            remaining = Some(0);
+            return None;
+        }
+        if id & 1 == 0 {
+            pending_node = Some(id >> 1);
+            continue;
+        }
+        if let Some(count) = remaining.as_mut() {
+            *count -= 1;
+            if *count == 0 && options.include_tie_breakers {
+                cutoff = dist;
+                remaining = None;
+            }
+        }
+        return Some(((id >> 1) as u32, dist));
+    })
+}
+
+// Use simple squared distance for backward compatibility
+struct SimpleSquaredDistance;
+impl<N: IndexableNum> SimpleDistanceMetric<N> for SimpleSquaredDistance {
+    fn distance(&self, x1: N, y1: N, x2: N, y2: N) -> N {
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        dx * dx + dy * dy
+    }
+    fn distance_to_bbox(&self, x: N, y: N, min_x: N, min_y: N, max_x: N, max_y: N) -> N {
+        let dx = axis_dist(x, min_x, max_x);
+        let dy = axis_dist(y, min_y, max_y);
+        dx * dx + dy * dy
+    }
+}
+
+// Keep the metric adapters identical for eager and streaming queries.
+#[allow(clippy::type_complexity)]
+fn point_callbacks<N: IndexableNum, M: SimpleDistanceMetric<N> + ?Sized>(
+    x: N,
+    y: N,
+    distance_metric: &M,
+) -> (
+    impl Fn([N; 4]) -> N + '_,
+    impl Fn(u32, [N; 4]) -> Option<N> + '_,
+) {
+    (
+        move |[min_x, min_y, max_x, max_y]| {
+            distance_metric.distance_to_bbox(x, y, min_x, min_y, max_x, max_y)
+        },
+        move |_, [min_x, min_y, max_x, max_y]| {
+            Some(distance_metric.distance_to_bbox(x, y, min_x, min_y, max_x, max_y))
+        },
+    )
+}
+
+#[cfg(feature = "use-geo_0_31")]
+#[allow(clippy::type_complexity)]
+fn geometry_callbacks<
+    'a,
+    N: IndexableNum,
+    M: DistanceMetric<N> + ?Sized,
+    A: GeometryAccessor + ?Sized,
+>(
+    query_geometry: &'a Geometry<f64>,
+    distance_metric: &'a M,
+    accessor: &'a A,
+) -> (
+    impl Fn([N; 4]) -> N + 'a,
+    impl Fn(u32, [N; 4]) -> Option<N> + 'a,
+) {
+    (
+        move |[min_x, min_y, max_x, max_y]| {
+            distance_metric.distance_geometry_to_bbox(query_geometry, min_x, min_y, max_x, max_y)
+        },
+        move |index, _bbox| {
+            Some(match accessor.get_geometry(index as usize) {
+                Some(item_geom) => distance_metric.distance_to_geometry(query_geometry, item_geom),
+                None => distance_metric.max_distance(),
+            })
+        },
+    )
 }
 
 /// A wrapper around a node and its distance for use in the priority queue.

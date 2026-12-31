@@ -47,3 +47,7 @@ required-features = ["use-geo_0_31"]
 [[bench]]
 name = "box_search"
 harness = false
+
+[[bench]]
+name = "query_cursors"
+harness = false
