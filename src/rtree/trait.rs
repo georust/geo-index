@@ -756,6 +756,43 @@ mod test {
         }
 
         #[test]
+        fn test_haversine_neighbors_match_brute_force() {
+            let mut points = vec![];
+            for i in 0..50 {
+                for j in 0..18 {
+                    points.push((-180.0 + 7.3 * i as f64, -85.0 + 9.7 * j as f64));
+                }
+            }
+            let mut builder = RTreeBuilder::<f64>::new_with_node_size(points.len() as u32, 4);
+            for (lon, lat) in &points {
+                builder.add(*lon, *lat, *lon, *lat);
+            }
+            let tree = builder.finish::<HilbertSort>();
+
+            let haversine = HaversineDistance::default();
+            for (lon, lat) in [
+                (-179.9, 0.0),
+                (179.9, 45.0),
+                (0.0, 88.0),
+                (-3.6, 60.0),
+                (90.0, -87.0),
+            ] {
+                let nearest = points
+                    .iter()
+                    .map(|(x, y)| haversine.distance(lon, lat, *x, *y))
+                    .fold(f64::INFINITY, f64::min);
+                let results =
+                    tree.neighbors_with_distance(lon, lat, NeighborsOptions::default(), &haversine);
+                assert_eq!(results.len(), 1);
+                assert!(
+                    (results[0].1 - nearest).abs() < 1e-6,
+                    "nearest neighbor of ({lon}, {lat}) at {} m, expected {nearest} m",
+                    results[0].1
+                );
+            }
+        }
+
+        #[test]
         fn test_backward_compatibility() {
             let mut builder = RTreeBuilder::<f64>::new(3);
             builder.add(0., 0., 1., 1.);
