@@ -8,6 +8,7 @@
 
 - Fix false matches in `KDTreeIndex::within` for very small or large radii and prevent integer overflow in distance and search bounds calculations.
 - Use the `earth_radius` of `HaversineDistance`. It was ignored in favour of the mean radius (6371008.8 m), so distances with the default radius (6378137 m) grow by 0.11%.
+- Make `HaversineDistance::distance_to_bbox` a lower bound of the distance to any point in the box. It clamped the longitude and latitude separately, which overestimates the distance across the antimeridian and west or east of a box, so nearest neighbor searches could return a farther item first.
 
 ### Performance
 

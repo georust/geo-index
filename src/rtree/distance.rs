@@ -153,7 +153,6 @@ impl<N: IndexableNum> SimpleDistanceMetric<N> for HaversineDistance {
         max_lon: N,
         max_lat: N,
     ) -> N {
-        // For geographic distance to bbox, find the closest point on the bbox
         let lon_f = lon.to_f64().unwrap_or(0.0);
         let lat_f = lat.to_f64().unwrap_or(0.0);
         let min_lon_f = min_lon.to_f64().unwrap_or(0.0);
@@ -161,12 +160,33 @@ impl<N: IndexableNum> SimpleDistanceMetric<N> for HaversineDistance {
         let max_lon_f = max_lon.to_f64().unwrap_or(0.0);
         let max_lat_f = max_lat.to_f64().unwrap_or(0.0);
 
-        let closest_lon = lon_f.clamp(min_lon_f, max_lon_f);
-        let closest_lat = lat_f.clamp(min_lat_f, max_lat_f);
-
         let point = Point::new(lon_f, lat_f);
-        let closest_point = Point::new(closest_lon, closest_lat);
-        N::from_f64(self.measure().distance(point, closest_point)).unwrap_or(N::max_value())
+
+        // Inside the longitude range, the closest point is on the same meridian.
+        if (min_lon_f..=max_lon_f).contains(&lon_f) {
+            let closest_point = Point::new(lon_f, lat_f.clamp(min_lat_f, max_lat_f));
+            return N::from_f64(self.measure().distance(point, closest_point))
+                .unwrap_or(N::max_value());
+        }
+
+        // Otherwise it is on one of the two bounding meridians. Along a parallel
+        // the distance only grows with the longitude difference, so the parallel
+        // edges need no separate check. On a meridian the closest point is not
+        // at the query latitude: it is where the great circle through the query
+        // point meets the meridian at a right angle.
+        let distance_to_meridian = |edge_lon: f64| {
+            let delta_lon = (edge_lon - lon_f).to_radians();
+            let lat_rad = lat_f.to_radians();
+            let closest_lat = lat_rad
+                .sin()
+                .atan2(lat_rad.cos() * delta_lon.cos())
+                .to_degrees()
+                .clamp(min_lat_f, max_lat_f);
+            self.measure()
+                .distance(point, Point::new(edge_lon, closest_lat))
+        };
+        let distance = distance_to_meridian(min_lon_f).min(distance_to_meridian(max_lon_f));
+        N::from_f64(distance).unwrap_or(N::max_value())
     }
 }
 
@@ -252,6 +272,38 @@ mod tests {
         let p2 = Geometry::Point(Point::new(90.0, 0.0));
         let distance: f64 = metric.distance_to_geometry(&p1, &p2);
         assert!((distance - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_haversine_distance_to_bbox_is_a_lower_bound() {
+        let metric = HaversineDistance::default();
+        // (query lon, query lat, min lon, min lat, max lon, max lat)
+        let cases = [
+            // East of the box: the closest point on the meridian is poleward of 60°
+            (0.0, 60.0, 10.0, 50.0, 20.0, 70.0),
+            // Across the antimeridian
+            (-179.5, 0.0, 170.0, -10.0, 179.9, 10.0),
+            (179.5, -30.0, -179.9, -40.0, -170.0, -20.0),
+            // Over the pole
+            (0.0, 89.0, 100.0, 80.0, 180.0, 85.0),
+            // Inside the longitude range
+            (15.0, 0.0, 10.0, 50.0, 20.0, 70.0),
+        ];
+        for (lon, lat, min_lon, min_lat, max_lon, max_lat) in cases {
+            let bound: f64 = metric.distance_to_bbox(lon, lat, min_lon, min_lat, max_lon, max_lat);
+            for i in 0..=20 {
+                for j in 0..=20 {
+                    let item_lon = min_lon + (max_lon - min_lon) * i as f64 / 20.0;
+                    let item_lat = min_lat + (max_lat - min_lat) * j as f64 / 20.0;
+                    let distance: f64 = metric.distance(lon, lat, item_lon, item_lat);
+                    assert!(
+                        bound <= distance + 1e-6,
+                        "bbox distance {bound} from ({lon}, {lat}) is above the distance \
+                         {distance} to ({item_lon}, {item_lat}) inside the box"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
